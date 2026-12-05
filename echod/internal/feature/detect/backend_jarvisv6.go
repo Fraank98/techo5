@@ -3,18 +3,72 @@ package detect
 import (
 	"log/slog"
 	"path/filepath"
+	"sync"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/jarvisv6"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
-// jarvisV6Backend is the Italian multi-model V6 pipeline. It shares TECHO5's
-// microphone/frontend path, not the generic OpenWakeWord Jarvis classifier.
+type v6Detector interface {
+	Process(frame []int16) (float64, jarvisv6.Hit, bool, error)
+}
+
+type v6Result struct {
+	score float64
+	hit   jarvisv6.Hit
+	ready bool
+	err   error
+}
+
+type v6Worker struct {
+	queue   chan []int16
+	results chan v6Result
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+func startV6Worker(detector v6Detector) *v6Worker {
+	w := &v6Worker{queue: make(chan []int16, 64), results: make(chan v6Result, 64),
+		stop: make(chan struct{}), done: make(chan struct{})}
+	go w.run(detector)
+	return w
+}
+
+func (w *v6Worker) run(detector v6Detector) {
+	defer close(w.done)
+	for {
+		select {
+		case <-w.stop:
+			return
+		case frame := <-w.queue:
+			score, hit, ready, err := detector.Process(frame)
+			result := v6Result{score: score, hit: hit, ready: ready, err: err}
+			select {
+			case w.results <- result:
+			case <-w.stop:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (w *v6Worker) close() {
+	w.once.Do(func() { close(w.stop) })
+	<-w.done
+}
+
+// jarvisV6Backend is the Italian multi-model V6 pipeline. Heavy confirmation
+// runs off TECHO5's microphone loop, as it does on the Echo Plus.
 type jarvisV6Backend struct {
-	detector *jarvisv6.Detector
-	id       string
-	score    float64
-	gone     []string
+	worker  *v6Worker
+	id      string
+	score   float64
+	gone    []string
+	dropped int
 }
 
 func (b *jarvisV6Backend) load(m wake.Model) error {
@@ -22,39 +76,60 @@ func (b *jarvisV6Backend) load(m wake.Model) error {
 	if err != nil {
 		return err
 	}
-	b.detector, b.id = detector, m.ID
+	b.close()
+	b.worker, b.id = startV6Worker(detector), m.ID
 	return nil
 }
 
 func (b *jarvisV6Backend) unload(id string) {
 	if id == b.id {
-		b.detector = nil
-		b.id = ""
-		b.score = 0
+		b.close()
 	}
 }
 
 func (b *jarvisV6Backend) feed(frame []int16) (map[string]float64, bool) {
-	if b.detector == nil {
+	if b.worker == nil {
 		return nil, false
 	}
-	score, hit, ready, err := b.detector.Process(frame)
-	if err != nil {
-		id := b.id
-		slog.Error("V6 wake word dropped: inference failed", "id", id, "err", err)
-		b.unload(id)
-		b.gone = append(b.gone, id)
-		return nil, false
+	updated := false
+	for {
+		select {
+		case result := <-b.worker.results:
+			if result.err != nil {
+				id := b.id
+				slog.Error("V6 wake word dropped: inference failed", "id", id, "err", result.err)
+				b.close()
+				b.gone = append(b.gone, id)
+				return nil, false
+			}
+			if result.ready {
+				b.score = result.score
+				if result.hit != jarvisv6.HitNone {
+					b.score = 1
+					slog.Info("V6 wake accepted", "id", b.id, "path", result.hit)
+				}
+				updated = true
+			}
+		default:
+			goto drained
+		}
 	}
-	if !ready {
-		return nil, false
+
+drained:
+	pcm := append([]int16(nil), frame...)
+	select {
+	case b.worker.queue <- pcm:
+	default:
+		clear(pcm)
+		b.dropped++
+		if b.dropped%100 == 1 {
+			slog.Warn("V6 inference queue full", "id", b.id, "dropped", b.dropped)
+		}
 	}
-	if hit != jarvisv6.HitNone {
-		score = 1
-		slog.Info("V6 wake accepted", "id", b.id, "path", hit)
+	if updated {
+		return map[string]float64{b.id: b.score}, true
 	}
-	b.score = score
-	return map[string]float64{b.id: score}, true
+	return nil, false
 }
 
 func (b *jarvisV6Backend) failed() []string {
@@ -63,4 +138,12 @@ func (b *jarvisV6Backend) failed() []string {
 	return gone
 }
 
-func (b *jarvisV6Backend) close() { b.detector = nil; b.id = ""; b.score = 0 }
+func (b *jarvisV6Backend) close() {
+	if b.worker != nil {
+		b.worker.close()
+		b.worker = nil
+	}
+	b.id = ""
+	b.score = 0
+	b.dropped = 0
+}
