@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/opus"
@@ -39,6 +40,7 @@ type WebRTC struct {
 	openOnce, closeOnce sync.Once
 	sendMu              sync.Mutex
 	remoteCodecs        []string
+	encoded, sent       atomic.Int64
 }
 
 func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, error) {
@@ -68,7 +70,10 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 		peer.Close()
 		return nil, err
 	}
-	channel.OnOpen(func() { w.openOnce.Do(func() { close(w.opened) }) })
+	channel.OnOpen(func() {
+		slog.Info("casa voice: data channel open")
+		w.openOnce.Do(func() { close(w.opened) })
+	})
 	channel.OnMessage(func(message webrtc.DataChannelMessage) {
 		if message.IsString || len(message.Data) <= 1<<20 {
 			var event map[string]any
@@ -80,8 +85,13 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 			}
 		}
 	})
-	peer.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { go w.receive(remote) })
+	peer.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		slog.Info("casa voice: remote track", "codec", remote.Codec().MimeType)
+		go w.receive(remote)
+	})
+	peer.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) { slog.Info("casa voice: ICE", "state", state.String()) })
 	peer.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		slog.Info("casa voice: connection", "state", state.String())
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateDisconnected {
 			w.events <- map[string]any{"type": "transport.closed"}
 		}
@@ -110,11 +120,25 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 	}
 	w.token = session.Token
 	w.remoteCodecs = sdpCodecs(session.SDP)
+	slog.Info("casa voice: remote codecs", "codecs", strings.Join(w.remoteCodecs, ","))
 	if err = peer.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: session.SDP}); err != nil {
+		w.stopProvider("client_error")
 		peer.Close()
 		return nil, err
 	}
 	go w.sendLoop()
+	go func() {
+		select {
+		case <-w.opened:
+		case <-time.After(15 * time.Second):
+			w.stopProvider("client_error")
+			select {
+			case w.events <- map[string]any{"type": "error", "code": "data_channel_timeout"}:
+			case <-w.done:
+			}
+		case <-w.done:
+		}
+	}()
 	return w, nil
 }
 
@@ -141,6 +165,9 @@ func (w *WebRTC) SendPCM16(frame []int16) error {
 			return err
 		}
 		payload := append([]byte(nil), packet[:n]...)
+		if w.encoded.Add(1) == 1 {
+			slog.Info("casa voice: first Opus packet encoded")
+		}
 		select {
 		case w.queue <- payload:
 		case <-w.done:
@@ -155,6 +182,7 @@ func (w *WebRTC) SendPCM16(frame []int16) error {
 func (w *WebRTC) sendLoop() {
 	select {
 	case <-w.opened:
+		slog.Info("casa voice: starting RTP sender", "queued", len(w.queue))
 	case <-w.done:
 		return
 	}
@@ -176,7 +204,11 @@ func (w *WebRTC) sendLoop() {
 			first = false
 			if err := w.track.WriteSample(media.Sample{Data: payload, Duration: 20 * time.Millisecond}); err != nil {
 				slog.Error("casa voice: RTP send failed", "err", err, "remote_codecs", strings.Join(w.remoteCodecs, ","))
+				w.stopProvider("client_error")
 				return
+			}
+			if w.sent.Add(1) == 1 {
+				slog.Info("casa voice: first RTP packet sent")
 			}
 		}
 	}
@@ -217,6 +249,14 @@ func sdpCodecs(sdp string) []string {
 		}
 	}
 	return out
+}
+
+func (w *WebRTC) stopProvider(reason string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		_ = w.client.Stop(ctx, w.token, reason)
+	}()
 }
 
 func (w *WebRTC) Close() {
