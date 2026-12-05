@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +37,8 @@ type WebRTC struct {
 	opened              chan struct{}
 	done                chan struct{}
 	openOnce, closeOnce sync.Once
+	sendMu              sync.Mutex
+	remoteCodecs        []string
 }
 
 func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, error) {
@@ -49,7 +53,7 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 	w := &WebRTC{client: client, peer: peer, encoder: encoder, up: audio.NewConverter(16000, opusRate, 1),
 		down: audio.NewConverter(opusRate, 16000, 1), queue: make(chan []byte, maxBufferedPackets),
 		events: make(chan map[string]any, 64), pcm: make(chan []int16, 100), opened: make(chan struct{}), done: make(chan struct{})}
-	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusRate, Channels: 2}, "jarvis-mic", "jarvis")
+	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusRate, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}, "jarvis-mic", "jarvis")
 	if err != nil {
 		peer.Close()
 		return nil, err
@@ -105,6 +109,7 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 		return nil, err
 	}
 	w.token = session.Token
+	w.remoteCodecs = sdpCodecs(session.SDP)
 	if err = peer.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: session.SDP}); err != nil {
 		peer.Close()
 		return nil, err
@@ -120,6 +125,8 @@ func (w *WebRTC) Opened() <-chan struct{}       { return w.opened }
 func (w *WebRTC) Closed() <-chan struct{}       { return w.done }
 
 func (w *WebRTC) SendPCM16(frame []int16) error {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
 	converted := w.up.Run(frame, nil)
 	w.pending = append(w.pending, converted...)
 	for len(w.pending) >= opusFrameSamples {
@@ -168,6 +175,7 @@ func (w *WebRTC) sendLoop() {
 			}
 			first = false
 			if err := w.track.WriteSample(media.Sample{Data: payload, Duration: 20 * time.Millisecond}); err != nil {
+				slog.Error("casa voice: RTP send failed", "err", err, "remote_codecs", strings.Join(w.remoteCodecs, ","))
 				return
 			}
 		}
@@ -198,6 +206,17 @@ func (w *WebRTC) receive(remote *webrtc.TrackRemote) {
 		default:
 		}
 	}
+}
+
+func sdpCodecs(sdp string) []string {
+	var out []string
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "a=rtpmap:") {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 func (w *WebRTC) Close() {

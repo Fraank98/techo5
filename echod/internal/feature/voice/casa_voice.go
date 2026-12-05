@@ -110,23 +110,43 @@ func (b *casaVoiceBackend) open(ctx context.Context, client *cv.Client, gen int)
 		}
 		return
 	}
-	b.opening = false
 	if err != nil {
+		b.opening = false
 		b.cancel = nil
 		b.mu.Unlock()
 		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
 		return
 	}
-	b.session = session
-	b.cancel = nil
-	pre := b.pre
-	b.pre = nil
 	b.mu.Unlock()
-	if len(pre) > 0 {
-		if err := session.SendPCM16(pre); err != nil {
-			b.postFor(gen, event{kind: evError, code: "casa-voice-audio", msg: err.Error()})
+	// Keep the session unpublished while the initial history drains. New live
+	// audio therefore stays in pre instead of overtaking it or sharing Opus's
+	// stateful encoder concurrently with the flush.
+	for {
+		b.mu.Lock()
+		if gen != b.generation {
+			b.mu.Unlock()
+			session.Close()
 			return
 		}
+		pre := b.pre
+		b.pre = nil
+		b.mu.Unlock()
+		if len(pre) > 0 {
+			if err := session.SendPCM16(pre); err != nil {
+				session.Close()
+				b.postFor(gen, event{kind: evError, code: "casa-voice-audio", msg: err.Error()})
+				return
+			}
+		}
+		b.mu.Lock()
+		if len(b.pre) == 0 {
+			b.session = session
+			b.opening = false
+			b.cancel = nil
+			b.mu.Unlock()
+			break
+		}
+		b.mu.Unlock()
 	}
 	slog.Info("casa voice: WebRTC session created")
 	go b.pump(session, gen)
