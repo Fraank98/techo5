@@ -49,7 +49,7 @@ func DialWebRTC(ctx context.Context, client *Client, buffered bool) (*WebRTC, er
 	w := &WebRTC{client: client, peer: peer, encoder: encoder, up: audio.NewConverter(16000, opusRate, 1),
 		down: audio.NewConverter(opusRate, 16000, 1), queue: make(chan []byte, maxBufferedPackets),
 		events: make(chan map[string]any, 64), pcm: make(chan []int16, 100), opened: make(chan struct{}), done: make(chan struct{})}
-	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusRate, Channels: 1}, "jarvis-mic", "jarvis")
+	track, err := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusRate, Channels: 2}, "jarvis-mic", "jarvis")
 	if err != nil {
 		peer.Close()
 		return nil, err
