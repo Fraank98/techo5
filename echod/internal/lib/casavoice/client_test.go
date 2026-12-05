@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,6 +72,21 @@ func TestClientPinningAndProtocol(t *testing.T) {
 	}
 	if !stopped || !acknowledged {
 		t.Fatal("stop or ack missing")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestClientDoesNotAssertTheGlobalTransport(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	previous := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("unexpected") })
+	defer func() { http.DefaultTransport = previous }()
+	if _, err := NewClient(testSettings(server)); err != nil {
+		t.Fatal(err)
 	}
 }
 
