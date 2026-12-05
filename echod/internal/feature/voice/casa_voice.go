@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
+	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
-	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 )
 
 type casaVoiceBackend struct {
@@ -54,8 +54,8 @@ func (b *casaVoiceBackend) clientFor() (*cv.Client, error) {
 	if b.client != nil && b.clientKey == key {
 		return b.client, nil
 	}
-	client, err := cv.NewClient(cv.Config{URL:settings.URL, DeviceID:settings.DeviceID,
-		Token:settings.Token, CertificateSHA256:settings.CertificateSHA256})
+	client, err := cv.NewClient(cv.Config{URL: settings.URL, DeviceID: settings.DeviceID,
+		Token: settings.Token, CertificateSHA256: settings.CertificateSHA256})
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +119,32 @@ func (b *casaVoiceBackend) open(ctx context.Context, client *cv.Client, gen int)
 		return
 	}
 	b.mu.Unlock()
+	select {
+	case <-session.Opened():
+	case <-ctx.Done():
+		session.Close()
+		return
+	case <-time.After(15 * time.Second):
+		session.Close()
+		return
+	}
+	b.mu.Lock()
+	clip := b.pre
+	b.pre = nil
+	b.mu.Unlock()
+	if len(clip) > 0 {
+		asrCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		err := cv.SubmitFirstTurn(asrCtx, client, session, clip)
+		cancel()
+		if err != nil {
+			slog.Warn("casa voice: first-turn ASR failed; using original PCM", "err", err)
+			b.mu.Lock()
+			b.pre = append(clip, b.pre...)
+			b.mu.Unlock()
+		} else {
+			slog.Info("casa voice: first-turn text submitted from Mimir")
+		}
+	}
 	// Keep the session unpublished while the initial history drains. New live
 	// audio therefore stays in pre instead of overtaking it or sharing Opus's
 	// stateful encoder concurrently with the flush.
