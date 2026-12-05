@@ -13,7 +13,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
-	cv "github.com/HuskerMinion/techo5/echod/internal/lib/casavoice"
+	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 )
 
 type casaVoiceBackend struct {
@@ -54,7 +54,8 @@ func (b *casaVoiceBackend) clientFor() (*cv.Client, error) {
 	if b.client != nil && b.clientKey == key {
 		return b.client, nil
 	}
-	client, err := cv.NewClient(settings)
+	client, err := cv.NewClient(cv.Config{URL:settings.URL, DeviceID:settings.DeviceID,
+		Token:settings.Token, CertificateSHA256:settings.CertificateSHA256})
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/HuskerMinion/techo5/echod/internal/lib/jarvisv6"
+	"github.com/Fraank98/jarvis-speaker/core/jarvisv6"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 

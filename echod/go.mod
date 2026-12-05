@@ -32,6 +32,7 @@ require (
 )
 
 require (
+	github.com/Fraank98/jarvis-speaker v0.0.0
 	github.com/cloudsoda/sddl v0.0.0-20250224235906-926454e91efc // indirect
 	github.com/emiago/dtls/v3 v3.0.0-20260122183559-8b8d23e359c0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
