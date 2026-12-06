@@ -1,0 +1,39 @@
+package config
+
+import (
+	"net/url"
+	"regexp"
+)
+
+// CasaVoice is the native Jarvis WebRTC satellite endpoint. The provider key
+// remains on the home service; this token authenticates only this logical device.
+type CasaVoice struct {
+	URL               string `json:"url,omitempty"`
+	DeviceID          string `json:"device_id,omitempty"`
+	Token             string `json:"token,omitempty"`
+	CertificateSHA256 string `json:"certificate_sha256,omitempty"`
+}
+
+var casaVoiceDevice = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+var casaVoicePin = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var casaVoiceToken = regexp.MustCompile(`^[A-Za-z0-9_-]{32,256}$`)
+
+func (c CasaVoice) Ready() bool {
+	u, err := url.Parse(c.URL)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" &&
+		casaVoiceDevice.MatchString(c.DeviceID) && casaVoiceToken.MatchString(c.Token) && casaVoicePin.MatchString(c.CertificateSHA256)
+}
+
+type CasaVoiceWriter struct{ st *Store }
+
+func (w CasaVoiceWriter) Set(endpoint, device, pin string) error {
+	return w.st.Update(func(c *Config) {
+		if c.CasaVoice.URL != endpoint || c.CasaVoice.DeviceID != device {
+			c.CasaVoice.Token = ""
+		}
+		c.CasaVoice.URL, c.CasaVoice.DeviceID, c.CasaVoice.CertificateSHA256 = endpoint, device, pin
+	})
+}
+func (w CasaVoiceWriter) SetToken(token string) error {
+	return w.st.Update(func(c *Config) { c.CasaVoice.Token = token })
+}

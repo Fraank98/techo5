@@ -297,6 +297,7 @@ func ClearSecrets(c *Config) {
 	c.CamStream.Pass = ""
 	c.Realtime.Key = ""
 	c.Realtime.MCPToken = ""
+	c.CasaVoice.Token = ""
 	for i := range c.Deck.Computers {
 		c.Deck.Computers[i].Key = ""
 	}
@@ -334,6 +335,8 @@ func KeepSecrets(c *Config, from Config) (reenter []string) {
 	keep(&c.Deck.OBS.Password, from.Deck.OBS.Password, c.Deck.OBS.Addr == from.Deck.OBS.Addr, "OBS's password")
 	keep(&c.Realtime.Key, from.Realtime.Key,
 		c.Realtime.Provider == from.Realtime.Provider && c.Realtime.Endpoint == from.Realtime.Endpoint, "realtime voice's key")
+	keep(&c.CasaVoice.Token, from.CasaVoice.Token,
+		c.CasaVoice.URL == from.CasaVoice.URL && c.CasaVoice.DeviceID == from.CasaVoice.DeviceID, "Casa Voice's device token")
 	// The token is for this device's Home Assistant, which a settings file does not name: kept whole.
 	c.Realtime.MCPToken = from.Realtime.MCPToken
 	// go2rtc's login is in its address: the device's is kept only for the same server (scheme, host and
