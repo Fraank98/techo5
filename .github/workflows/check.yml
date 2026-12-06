@@ -7,7 +7,7 @@ name: check
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
 
 permissions:
