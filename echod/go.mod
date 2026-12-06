@@ -3,6 +3,7 @@ module github.com/HuskerMinion/techo5/echod
 go 1.27.0
 
 require (
+	github.com/Fraank98/jarvis-speaker v0.0.0-20261206081449-fd5394a298ed
 	github.com/Sendspin/sendspin-go v1.8.2
 	github.com/cloudsoda/go-smb2 v0.0.0-20261103071945-eb7a6cfa5657
 	github.com/emiago/diago v0.32.0
@@ -32,7 +33,6 @@ require (
 )
 
 require (
-	github.com/Fraank98/jarvis-speaker v0.0.0
 	github.com/cloudsoda/sddl v0.0.0-20250224235906-926454e91efc // indirect
 	github.com/emiago/dtls/v3 v3.0.0-20260122183559-8b8d23e359c0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
@@ -69,7 +69,6 @@ require (
 	github.com/pion/sdp/v3 v3.0.20 // indirect
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
-	github.com/pion/transport/v3 v3.1.1 // indirect
 	github.com/pion/transport/v4 v4.0.1 // indirect
 	github.com/pion/transport/v5 v5.1.5 // indirect
 	github.com/pion/turn/v5 v5.1.3 // indirect
@@ -93,3 +92,5 @@ require (
 )
 
 replace github.com/zserge/microwakeword => ./third_party/microwakeword
+
+replace github.com/Fraank98/jarvis-speaker => ./third_party/jarvis-speaker

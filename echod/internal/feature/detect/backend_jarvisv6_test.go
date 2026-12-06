@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HuskerMinion/techo5/echod/internal/lib/jarvisv6"
+	"github.com/Fraank98/jarvis-speaker/core/jarvisv6"
 )
 
 type fakeV6Detector struct{ frames int }
