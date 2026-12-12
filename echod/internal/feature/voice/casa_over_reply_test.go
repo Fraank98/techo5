@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
@@ -301,5 +302,152 @@ func TestWhatIsSentCatchesUpWithTheMicrophones(t *testing.T) {
 	}
 	if left != behind {
 		t.Fatalf("%d frames of quiet were left out to make up %d", left, behind)
+	}
+}
+
+// gateFrame is what one frame of a mode's filter comes to, with no local interruption allowed.
+func gateFrame(t *testing.T, o *overReply, level int) []int16 {
+	t.Helper()
+	send, h := o.filter(frameAt(level), true)
+	if h != overNothing {
+		t.Fatalf("a local settlement %v in a mode that leaves it to the remote model", h)
+	}
+	return send
+}
+
+// wantFrame fails unless send is one frame of level.
+func wantFrame(t *testing.T, what string, send []int16, level int) {
+	t.Helper()
+	want := frameAt(level)
+	if len(send) != len(want) {
+		t.Fatalf("%s: %d samples sent, want %d", what, len(send), len(want))
+	}
+	for i := range want {
+		if send[i] != want[i] {
+			t.Fatalf("%s: sample %d is %d, want %d", what, i, send[i], want[i])
+		}
+	}
+}
+
+// gateOpeningFrames is 2.5 s as 20 ms frames, written out so a wrong duration in the filter is noticed.
+const gateOpeningFrames = 125
+
+func gateOver(t *testing.T, m gateMode) (*overReply, *bool) {
+	if mic.FrameSamples != 320 {
+		t.Fatalf("frames of %d samples are not the 20 ms at 16 kHz that gateOpeningFrames counts", mic.FrameSamples)
+	}
+	sounding, _ := soundingReply(t)
+	o := &overReply{}
+	o.setMode(m)
+	return o, sounding
+}
+
+func TestGateRawSendsTheMicrophonesUntouched(t *testing.T) {
+	o, sounding := gateOver(t, gateRaw)
+	for _, on := range []bool{false, true} {
+		*sounding = on
+		for i := range 2 * openingFrames {
+			level := voiceLevel - i
+			wantFrame(t, "raw", gateFrame(t, o, level), level)
+		}
+	}
+}
+
+func TestGateOpeningKeepsOnlyTheStartOfTheReply(t *testing.T) {
+	o, sounding := gateOver(t, gateOpening)
+	wantFrame(t, "nothing playing", gateFrame(t, o, voiceLevel), voiceLevel)
+
+	*sounding = true
+	for i := range gateOpeningFrames {
+		wantFrame(t, fmt.Sprintf("frame %d of the opening", i+1), gateFrame(t, o, voiceLevel), 0)
+	}
+	for i := range 2 * overReplyLongest {
+		wantFrame(t, fmt.Sprintf("frame %d past the opening", gateOpeningFrames+1+i), gateFrame(t, o, voiceLevel), voiceLevel)
+	}
+
+	*sounding = false
+	wantFrame(t, "the reply over", gateFrame(t, o, voiceLevel), voiceLevel)
+	*sounding = true
+	wantFrame(t, "the opening of the next reply", gateFrame(t, o, voiceLevel), 0)
+}
+
+func TestGateAttenuateLowersWhatIsSentWhileTheReplySounds(t *testing.T) {
+	o, sounding := gateOver(t, gateAttenuate)
+	wantFrame(t, "nothing playing", gateFrame(t, o, voiceLevel), voiceLevel)
+
+	// Samples and what a quarter of each is, truncated toward zero, written out and not computed.
+	samples := []int16{8000, -8000, 32767, -32768, 7, -7, 0}
+	quarters := []int16{2000, -2000, 8191, -8192, 1, -1, 0}
+	frame := func() []int16 {
+		pcm := make([]int16, mic.FrameSamples)
+		for i := range pcm {
+			pcm[i] = samples[i%len(samples)]
+		}
+		return pcm
+	}
+
+	*sounding = true
+	for i := range gateOpeningFrames {
+		in := frame()
+		send, h := o.filter(in, true)
+		if h != overNothing {
+			t.Fatalf("a local settlement %v", h)
+		}
+		if len(send) != len(in) || rms(send) != 0 {
+			t.Fatalf("frame %d of the opening was not silence", i+1)
+		}
+	}
+	for n := gateOpeningFrames + 1; n <= gateOpeningFrames+2*overReplyLongest; n++ {
+		in := frame()
+		send, h := o.filter(in, true)
+		if h != overNothing {
+			t.Fatalf("a local settlement %v", h)
+		}
+		if len(send) != len(in) {
+			t.Fatalf("frame %d: %d samples sent, want %d", n, len(send), len(in))
+		}
+		for i := range in {
+			if want := quarters[i%len(quarters)]; send[i] != want {
+				t.Fatalf("frame %d sample %d is %d, want %d for %d", n, i, send[i], want, in[i])
+			}
+		}
+		if in[0] != samples[0] {
+			t.Fatal("the microphone frame was changed in place")
+		}
+	}
+
+	*sounding = false
+	wantFrame(t, "the reply over", gateFrame(t, o, voiceLevel), voiceLevel)
+}
+
+func TestGateHalfDuplexSendsSilenceForTheWholeReply(t *testing.T) {
+	o, sounding := gateOver(t, gateHalfDuplex)
+	wantFrame(t, "nothing playing", gateFrame(t, o, voiceLevel), voiceLevel)
+
+	*sounding = true
+	for range openingFrames + 2*overReplyLongest {
+		wantFrame(t, "the reply sounding", gateFrame(t, o, voiceLevel), 0)
+	}
+
+	*sounding = false
+	wantFrame(t, "the reply over", gateFrame(t, o, voiceLevel), voiceLevel)
+}
+
+func TestGateModeNamesParse(t *testing.T) {
+	for name, want := range map[string]gateMode{
+		"gate":       gateConfirm,
+		"raw":        gateRaw,
+		"opening":    gateOpening,
+		"attenuate":  gateAttenuate,
+		"halfduplex": gateHalfDuplex,
+	} {
+		if got, ok := parseGateMode(name); !ok || got != want {
+			t.Errorf("%q parsed as %v, %v, want %v, true", name, got, ok, want)
+		}
+	}
+	for _, name := range []string{"", "RAW", "Raw", " raw", "raw ", "gate ", "half duplex", "unknown"} {
+		if got, ok := parseGateMode(name); ok || got != gateConfirm {
+			t.Errorf("%q parsed as %v, %v, want the zero mode and false", name, got, ok)
+		}
 	}
 }

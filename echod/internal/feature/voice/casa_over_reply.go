@@ -52,7 +52,40 @@ const (
 	// lateAfter how many in a row come first, so the gaps between words keep their length.
 	lateLevel = 50.0
 	lateAfter = 10
+
+	// attenuateGain is what gateAttenuate multiplies every sample by once the opening is past: -12 dB.
+	attenuateGain = 0.25
 )
+
+// gateMode is what is sent of the microphones while the reply sounds. The zero value is the filter's
+// own confirmation of a voice over the reply; the others send it all or part of it as it is, and leave
+// what to do about speech over the reply to the remote model.
+type gateMode int
+
+const (
+	gateConfirm    gateMode = iota // gate: the local weighing below
+	gateRaw                        // raw: the microphones untouched, always
+	gateOpening                    // opening: silence for the opening of the reply, then untouched
+	gateAttenuate                  // attenuate: as opening, then 12 dB down for as long as the reply sounds
+	gateHalfDuplex                 // halfduplex: silence for as long as the reply sounds
+)
+
+// parseGateMode is the mode a name stands for, exactly as written in lower case.
+func parseGateMode(s string) (gateMode, bool) {
+	switch s {
+	case "gate":
+		return gateConfirm, true
+	case "raw":
+		return gateRaw, true
+	case "opening":
+		return gateOpening, true
+	case "attenuate":
+		return gateAttenuate, true
+	case "halfduplex":
+		return gateHalfDuplex, true
+	}
+	return gateConfirm, false
+}
 
 // replySounding is whether the reply is coming out of the speaker, which starts well after the turn is
 // replying: the player brings the amplifier up first, and the provider's audio takes its time.
@@ -131,6 +164,14 @@ type overReply struct {
 	// what goes ahead of the first sound. spoken is that sound having come.
 	lead   []int16
 	spoken bool
+	// mode is what is sent while the reply sounds.
+	mode gateMode
+}
+
+func (o *overReply) setMode(m gateMode) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.mode = m
 }
 
 // begin is a session being opened: the last one is forgotten, and nothing goes out until sending.
@@ -251,6 +292,9 @@ func (o *overReply) withoutQuiet(pcm []int16) []int16 {
 }
 
 func (o *overReply) weigh(pcm []int16, sounding, replying bool) ([]int16, overHeard) {
+	if o.mode != gateConfirm {
+		return o.gate(pcm, sounding), overNothing
+	}
 	// A dip in the playback reference must not release an unconfirmed candidate.
 	if !sounding && !o.held {
 		send := append(o.kept, pcm...)
@@ -333,6 +377,35 @@ func (o *overReply) weigh(pcm []int16, sounding, replying bool) ([]int16, overHe
 		return nil, overNoise
 	}
 	return nil, overNothing
+}
+
+// gate is what to send for a frame in the modes that do not weigh a voice over the reply.
+func (o *overReply) gate(pcm []int16, sounding bool) []int16 {
+	if o.mode == gateRaw {
+		return pcm
+	}
+	if !sounding {
+		o.sounding = false
+		return pcm
+	}
+	if !o.sounding {
+		o.sounding, o.opening = true, samplesIn(replyOpening)
+	}
+	if o.mode == gateHalfDuplex {
+		return make([]int16, len(pcm))
+	}
+	if o.opening > 0 {
+		o.opening -= len(pcm)
+		return make([]int16, len(pcm))
+	}
+	if o.mode != gateAttenuate {
+		return pcm
+	}
+	quieter := make([]int16, len(pcm))
+	for i, s := range pcm {
+		quieter[i] = int16(float64(s) * attenuateGain)
+	}
+	return quieter
 }
 
 // begins is a sound over the reply beginning: the voice detector hears it from what was kept, afresh,
