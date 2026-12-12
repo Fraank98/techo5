@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ "${1:-}" = --factory ]; then
+    [ -x /run/factory-aec/launch ] || exit 1
+    gain=$(cat /run/factory-aec/gain-db 2>/dev/null || echo 0)
+    dump=$(cat /run/factory-aec/dump-mb 2>/dev/null || echo 0)
+    exec /run/factory-aec/launch /run/factory-aec/root "$gain" "$dump" 2> /run/factory-aec/helper.log
+fi
+exec /usr/local/bin/techo5-aec.bin "$@" --gain-db 36

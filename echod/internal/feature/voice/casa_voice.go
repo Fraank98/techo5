@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 )
 
 // casaVoiceBackend is the TECHO5 hardware/lifecycle adapter. Conversation
@@ -23,6 +26,11 @@ type casaVoiceBackend struct {
 	clientKey string
 	engine    *cv.Engine
 	acked     map[string]casaAck
+	over      overReply
+	// staleAudio is set from the moment the provider hears the user until its next reply begins: what
+	// still arrives in between belongs to the reply that was cut, and would open a false one. So would
+	// the packets a session sends as it opens, before any reply, and it is set from there too.
+	staleAudio atomic.Bool
 }
 
 type casaAck struct {
@@ -74,9 +82,19 @@ func (b *casaVoiceBackend) Start(string) error {
 		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
 		return nil
 	}
+	// A follow-up finds the session open and starts nothing: what the filter knows of it still holds.
+	if b.engine.VoiceState() == "idle" {
+		b.over.begin()
+		b.staleAudio.Store(true)
+	}
+	// The first sentence goes to the provider as audio, as every one after it does, and not as text from
+	// the paired recognizer. That one fused the name with the word after it: "Jarvis, mi dai la ricetta"
+	// came back as "mi smidai", "li smide", "chismire" and "Jarvis-Suita" in four conversations in a row
+	// (2026-12-09 and -10), from the microphones' own audio as from the chain's, and the provider
+	// answered the made-up word.
 	b.engine.Start(client, func(ctx context.Context) (cv.RealtimeSession, error) {
 		return cv.DialWebRTC(ctx, client, true)
-	}, nil, true)
+	}, nil, false)
 	return nil
 }
 
@@ -85,32 +103,89 @@ func (b *casaVoiceBackend) Audio(frame []byte) error {
 	for i := range pcm {
 		pcm[i] = int16(binary.LittleEndian.Uint16(frame[2*i:]))
 	}
-	return b.engine.Audio(pcm)
+	send, heard := b.over.filter(pcm, b.engine.VoiceState() == "speaking")
+	switch heard {
+	case overSound:
+		slog.Info("casa voice: checking speech over the reply")
+	case overUser:
+		// The provider has not heard the user yet and goes on sending the reply: what is left of it is
+		// dropped, as it is when the provider is the one that hears them.
+		slog.Info("casa voice: speech over the reply heard here")
+		b.interruptReply()
+		b.post(event{kind: evBargeIn})
+	case overNoise:
+		slog.Info("casa voice: the sound over the reply was not speech")
+	}
+	if len(send) == 0 {
+		return nil
+	}
+	return b.engine.Audio(send)
 }
 
-// End completes only the buffered first-turn capture. Once live, provider VAD
-// owns follow-ups and barge-in; Engine.End intentionally has no live effect.
-func (b *casaVoiceBackend) End() error {
-	b.engine.End()
-	return nil
+// End has nothing to end: the provider's voice detection owns every turn, the first included, and
+// the microphones go on reaching it.
+func (b *casaVoiceBackend) End() error { return nil }
+
+func (b *casaVoiceBackend) interruptReply() {
+	b.staleAudio.Store(true)
+	b.over.interrupt()
 }
 
 func (b *casaVoiceBackend) Stop() error {
+	slog.Info("casa voice: stop requested by the device")
 	b.engine.Stop("user")
 	return nil
 }
 
 func (b *casaVoiceBackend) engineEvent(e cv.EngineEvent) {
+	if e.Kind != cv.EventAudio && e.Kind != cv.EventRTPAudio {
+		slog.Info("casa voice: engine event", "kind", e.Kind, "state", e.State, "action", e.Action,
+			"reason", e.Reason, "code", e.Code, "heard", e.Text, "stale", b.staleAudio.Load())
+	}
 	switch e.Kind {
+	case cv.EventSession:
+		led.SetEchoPhase(led.EchoConnecting)
+	case cv.EventRTPAudio:
+		b.over.sending()
+	case cv.EventStop:
+		led.SetEchoPhase(led.EchoIdle)
 	case cv.EventAudio:
+		if b.staleAudio.Load() {
+			return
+		}
+		led.FeedEchoLevel(e.Audio)
 		b.post(event{kind: evStreamAudio, audio: e.Audio})
+	case cv.EventPlayback:
+		switch e.Action {
+		case "started":
+			b.over.playbackStarted()
+			b.staleAudio.Store(false)
+		case "cleared", "stopped":
+			b.staleAudio.Store(true)
+		}
 	case cv.EventHeard:
 		b.post(event{kind: evHeard, text: e.Text})
 	case cv.EventReplyText:
 		b.post(event{kind: evReplyText, text: e.Text, spoken: e.Spoken})
 	case cv.EventStreamEnd:
 		b.post(event{kind: evStreamEnd})
+	case cv.EventState:
+		switch e.State {
+		case "listening":
+			led.SetEchoPhase(led.EchoListening)
+		case "user_speaking":
+			led.SetEchoPhase(led.EchoUserSpeaking)
+		case "thinking":
+			led.SetEchoPhase(led.EchoThinking)
+		case "speaking":
+			led.SetEchoPhase(led.EchoSpeaking)
+		}
+		if e.State == "user_speaking" {
+			b.interruptReply()
+			b.post(event{kind: evBargeIn})
+		}
 	case cv.EventRunEnd:
+		led.SetEchoPhase(led.EchoIdle)
 		b.post(event{kind: evRunEnd})
 	case cv.EventError:
 		b.post(event{kind: evError, code: e.Code, msg: e.Message})

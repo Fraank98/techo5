@@ -235,7 +235,14 @@ func newDetect() *Detect {
 		return slackFor(slot, mic.Get().Canceling(), onCall, ring.IsSounding())
 	}
 	e.Threshold = func(slot int) float64 {
-		return thresholdWithPlayback(slot, base, config.Get().Wake.Stop.Threshold, slack(slot), wakeword.PlayingThreshold)
+		stop := config.Get().Wake.Stop
+		// A stop word given a threshold of its own for playing is judged by it there, as a wake word is
+		// (PlayingThresholdAt): the allowance below assumes the canceller leaves the word quieter, which on
+		// a device whose canceller leaves the reply itself audible is the wrong way round.
+		if slot == StopSlot && slack(slot) && stop.PlayingThreshold > 0 {
+			return stop.PlayingThresholdAt()
+		}
+		return thresholdWithPlayback(slot, base, stop.Threshold, slack(slot), wakeword.PlayingThreshold)
 	}
 	// While the speaker's allowance is off its threshold, the stop word's near misses are logged from
 	// under its cutoff, rather than from NearMiss, which is where its cutoff then sits (stop.go). The

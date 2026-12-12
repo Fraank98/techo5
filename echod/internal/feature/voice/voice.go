@@ -505,10 +505,11 @@ func SetShownHere(fn func(heard string) bool) { shownHere = fn }
 
 // Interrupt is the stop word.
 //
-// It only acts while the device is making a sound. "Stop" is an ordinary word: somebody halfway through
-// "stop the timer" is talking to Home Assistant, not to the device, and cutting their turn off there
-// would be worse than not listening for it at all. Nothing is playing then, so there is nothing the word
-// could sensibly mean.
+// It acts while the device is making a sound or a turn is still open, such as the follow-up listening
+// window after a reply. "Stop" is an ordinary word: somebody halfway through "stop the timer" with no
+// turn open is talking to Home Assistant, not to the device, and cutting their turn off there would be
+// worse than not listening for it at all. With nothing playing and no turn open, there is nothing the
+// word could sensibly mean.
 func (v *Voice) Interrupt() {
 	// "<wake word>, stop" over a video: the turn's listening screen covered it and paused it under it,
 	// so nothing sounds, and the music below cannot find it either; the video is what was meant. While
@@ -531,7 +532,7 @@ func (v *Voice) Interrupt() {
 			return
 		}
 	}
-	if !speaker.Sound().Busy() && !ring.IsSounding() {
+	if !speaker.Sound().Busy() && !ring.IsSounding() && !v.turn.Busy() {
 		if !musicPlaying() && !videoRunning() {
 			// Nothing audible, but the wake light held at full after an alarm (#161) is the device
 			// plainly doing something, and stop is what somebody waking under it says to turn it off.

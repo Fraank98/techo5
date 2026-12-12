@@ -113,6 +113,8 @@ const (
 	EffectTwinkle      = "Twinkle"
 	// EffectTalker points at whoever is talking, where the microphones can tell (SetTalker).
 	EffectTalker = "Toward Talker"
+	// EffectEchoPlus shows a Casa Voice conversation in the colors of the Echo Plus speaker (SetEchoPhase).
+	EffectEchoPlus = "Echo Plus"
 
 	// Ambient, in their own.
 	EffectCrimsonHeartbeat = "Crimson Heartbeat"

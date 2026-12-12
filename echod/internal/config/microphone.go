@@ -177,6 +177,11 @@ const (
 	// and noise suppression. Not offered on an image without the helper, and a saved choice falls back
 	// to the built-in one there.
 	CancelWebRTC CancelEngine = "webrtc"
+
+	// CancelFactory is the unit's own factory voice chain in the same helper (tools/factory-aec), which
+	// runs all the time rather than only over playback. Set in the saved state, not offered in the
+	// select: it exists only where the helper was installed by hand.
+	CancelFactory CancelEngine = "factory"
 )
 
 // CancelEngines is the choice, for a select.
@@ -186,6 +191,8 @@ func (e CancelEngine) Label() string {
 	switch e {
 	case CancelWebRTC:
 		return "WebRTC"
+	case CancelFactory:
+		return "Factory"
 	case CancelBuiltin, "":
 		return "Built-in"
 	}

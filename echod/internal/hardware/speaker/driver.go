@@ -21,8 +21,10 @@ type Driver struct {
 
 	mu  sync.Mutex
 	now *Claim
-	bg  Background
-	arb *Arbiter
+	// paused is the claim whose words are stopped where they are (HoldSpeech), nil for none.
+	paused *Claim
+	bg     Background
+	arb    *Arbiter
 
 	// yielded is whether the background has been told to stand down, kept equal to "something holds the
 	// speaker". It is a flag rather than a count because claims displace one another: pairing a suspend
@@ -310,6 +312,11 @@ func (d *Driver) settle() {
 	d.mu.Lock()
 	d.p.Hold(d.now != nil)
 	d.p.SetRole(roleOf(d.now))
+	if d.paused != nil && d.paused != d.now {
+		// A hold is of what was being said when it was asked for: what is said next plays.
+		d.paused = nil
+		d.p.HoldQueue(false)
+	}
 	want := d.now != nil && !d.now.over
 	if want == d.yielded {
 		d.mu.Unlock()
@@ -327,6 +334,21 @@ func (d *Driver) settle() {
 		return
 	}
 	bg.Resume()
+}
+
+// HoldSpeech stops what the claim that has the speaker is saying where it is, or lets it go on from
+// there. It lasts no longer than that claim does.
+func (d *Driver) HoldSpeech(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.now == nil {
+		return
+	}
+	d.paused = nil
+	if on {
+		d.paused = d.now
+	}
+	d.p.HoldQueue(on)
 }
 
 // Interject makes a sound without taking the speaker from what has it. Short feedback — a volume

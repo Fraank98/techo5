@@ -81,10 +81,17 @@ type canceller struct {
 	// adapting is what SetAdapting last asked for, so a filter built by fitTaps starts the same way.
 	adapting atomic.Bool
 
-	// ext is WebRTC's canceller in a helper process (webrtc.go), used instead of filter while it is
-	// set and healthy. engine names which one the user asked for.
+	// ext is a canceller in a helper process (webrtc.go), WebRTC's or the factory voice chain, used
+	// instead of filter while it is set and healthy. engine names which one the user asked for.
 	ext    *external
 	engine string
+	path   *speakerPath
+
+	// always keeps the helper running with nothing playing. The factory chain is a whole voice front
+	// end, with noise reduction and leveling of its own, so what it hands back during a reply is some
+	// 40 dB over the mix: a voice that crossed the end of a reply changed level mid-word, and the
+	// leveler after it could not be trusted to close the gap (2026-12-09).
+	always bool
 
 	// ref and mono are reused every frame; decoding into them keeps the audio path free of allocation.
 	ref  []int16
@@ -228,23 +235,30 @@ func (c *canceller) fitTaps(taps int) {
 	slog.Info("echo cancellation filter length", "from", old.Taps(), "to", taps)
 }
 
-// setEngine picks the canceller: "builtin" is the LMS filter above, "webrtc" the helper process.
-// It reports what it settled on: webrtc falls back to builtin when the helper cannot start.
+// helperArgs is how the helper is started for each engine it runs.
+var helperArgs = map[string][]string{"webrtc": {"--ns", "low"}, "factory": {"--factory"}}
+
+// setEngine picks the canceller: "builtin" is the LMS filter above, "webrtc" and "factory" the helper
+// process. It reports what it settled on: a helper that cannot start falls back to builtin.
 func (c *canceller) setEngine(name string) string {
 	if c.ext != nil {
 		c.ext.Close()
 		c.ext = nil
 	}
-	c.engine = "builtin"
-	if name != "webrtc" {
+	c.engine, c.always, c.path = "builtin", false, nil
+	args, helped := helperArgs[name]
+	if !helped {
 		return c.engine
 	}
-	e, err := startExternal("--ns", "low")
+	e, err := startExternal(args...)
 	if err != nil {
-		slog.Warn("webrtc echo cancellation unavailable, using the built-in filter", "err", err)
+		slog.Warn("echo cancellation helper unavailable, using the built-in filter", "engine", name, "err", err)
 		return c.engine
 	}
-	c.ext, c.engine = e, "webrtc"
+	c.ext, c.engine, c.always = e, name, name == "factory"
+	if freqCancel && c.always {
+		c.path = newSpeakerPath()
+	}
 	return c.engine
 }
 
@@ -253,15 +267,19 @@ func (c *canceller) setEngine(name string) string {
 func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
 	if c.ext != nil {
 		if c.ext.Healthy() {
-			out, err := c.ext.Process(mic, ref)
+			input := mic
+			if c.path != nil {
+				input = c.path.clean(mic, ref)
+			}
+			out, err := c.ext.Process(input, ref)
 			if err == nil {
 				return out, c.ext.ERLE(), nil
 			}
-			slog.Warn("webrtc echo cancellation failed, using the built-in filter", "err", err)
+			slog.Warn("echo cancellation helper failed, using the built-in filter", "engine", c.engine, "err", err)
 		}
 		c.ext.Close()
 		c.ext = nil
-		c.engine = "builtin"
+		c.engine, c.always, c.path = "builtin", false, nil
 	}
 	f := c.filter.Load()
 	out, err := f.Process(mic, ref)
@@ -296,7 +314,7 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 			c.erle.Store(0)
 			c.best.Store(0)
 		}
-		return nil
+		return c.between(mic)
 	}
 
 	if !c.active.Swap(true) {
@@ -319,10 +337,26 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		c.best.Store(erle)
 	}
 
-	// The engines hand back a buffer of their own that the next block overwrites, and the caller runs
-	// the denoiser and the leveler over what this returns, so the block is moved somewhere they may
-	// write on. This buffer is reused as well: what apply returns is only good until the next call,
-	// and broadcast copies it before any listener keeps it.
+	return c.own(out)
+}
+
+// between is the block while nothing plays: nil, for the mix, unless the helper runs always.
+func (c *canceller) between(mic []int16) []int16 {
+	if !c.always || c.ext == nil {
+		return nil
+	}
+	out, _, err := c.process(mic, c.ref)
+	if err != nil || c.ext == nil {
+		return nil
+	}
+	return c.own(out)
+}
+
+// own moves a block somewhere the caller may write on. The engines hand back a buffer of their own
+// that the next block overwrites, and the caller runs the denoiser and the leveler over what apply
+// returns. This buffer is reused as well: what apply returns is only good until the next call, and
+// broadcast copies it before any listener keeps it.
+func (c *canceller) own(out []int16) []int16 {
 	if cap(c.mono) < len(out) {
 		c.mono = make([]int16, len(out))
 	}
@@ -394,7 +428,7 @@ func (s *Source) SetCanceling(on bool) {
 	s.canceling = on
 }
 
-// SetCancelEngine chooses which canceller runs — "builtin" or "webrtc" — and reports what it
+// SetCancelEngine chooses which canceller runs — "builtin", "webrtc" or "factory" — and reports what it
 // settled on. Serialized with the capture loop, since the engine is used from there.
 func (s *Source) SetCancelEngine(name string) string {
 	if s.cancel == nil {
