@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type Client struct {
@@ -115,10 +117,26 @@ func (c *Client) request(ctx context.Context, method, path, contentType string, 
 
 func casaVoicePath(path string) bool {
 	switch path {
-	case "config", "session", "status", "stop", "heartbeat", "ack", "first-turn-presence", "first-turn-transcript":
+	case "config", "session", "status", "stop", "heartbeat", "ack", "first-turn-presence", "first-turn-transcript", "live":
 		return true
 	}
 	return false
+}
+
+func (c *Client) Dial(ctx context.Context, path string) (*websocket.Conn, error) {
+	if !casaVoicePath(path) {
+		return nil, fmt.Errorf("casa voice: invalid path")
+	}
+	headers := http.Header{}
+	headers.Set("X-Satellite-Id", c.id)
+	headers.Set("Authorization", "Bearer "+c.token)
+	transport := c.http.Transport.(*http.Transport)
+	dialer := websocket.Dialer{Proxy: transport.Proxy, TLSClientConfig: transport.TLSClientConfig, NetDialContext: transport.DialContext}
+	conn, response, err := dialer.DialContext(ctx, "wss"+strings.TrimPrefix(c.base, "https")+"/satellite/v1/"+path, headers)
+	if response != nil && response.Body != nil {
+		response.Body.Close()
+	}
+	return conn, err
 }
 
 func (c *Client) Session(ctx context.Context, sdp string, buffered bool) (Session, error) {

@@ -15,18 +15,21 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
 // casaVoiceBackend is the TECHO5 hardware/lifecycle adapter. Conversation
 // semantics live in jarvis-speaker's shared Engine and its conformance suite.
 type casaVoiceBackend struct {
-	post      func(event)
-	mu        sync.Mutex
-	client    *cv.Client
-	clientKey string
-	engine    *cv.Engine
-	acked     map[string]casaAck
-	over      overReply
+	post       func(event)
+	mu         sync.Mutex
+	client     *cv.Client
+	clientKey  string
+	engine     *cv.Engine
+	dialWebRTC func(context.Context, *cv.Client, bool) (cv.RealtimeSession, error)
+	dialRelay  func(context.Context, *cv.Client, cv.RelayHello) (cv.RealtimeSession, error)
+	acked      map[string]casaAck
+	over       overReply
 	// staleAudio is set from the moment the provider hears the user until its next reply begins: what
 	// still arrives in between belongs to the reply that was cut, and would open a false one. So would
 	// the packets a session sends as it opens, before any reply, and it is set from there too.
@@ -37,6 +40,45 @@ type casaAck struct {
 	ok   bool
 	code string
 	at   time.Time
+}
+
+// relayEngineSession delivers transport.closed before exposing Closed to Engine.
+// Otherwise Engine's select may observe Closed first and leave its turn active.
+type relayEngineSession struct {
+	cv.RealtimeSession
+	events     chan map[string]any
+	done, stop chan struct{}
+	stopOnce   sync.Once
+}
+
+func engineRelay(session cv.RealtimeSession) *relayEngineSession {
+	s := &relayEngineSession{RealtimeSession: session, events: make(chan map[string]any),
+		done: make(chan struct{}), stop: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for {
+			select {
+			case <-s.stop:
+				return
+			case event := <-session.Events():
+				select {
+				case s.events <- event:
+				case <-s.stop:
+					return
+				}
+				if event["type"] == "transport.closed" {
+					return
+				}
+			}
+		}
+	}()
+	return s
+}
+
+func (s *relayEngineSession) Events() <-chan map[string]any { return s.events }
+func (s *relayEngineSession) Closed() <-chan struct{}       { return s.done }
+func (s *relayEngineSession) Close() {
+	s.stopOnce.Do(func() { close(s.stop); s.RealtimeSession.Close() })
 }
 
 func newCasaVoice(post func(event)) *casaVoiceBackend {
@@ -75,6 +117,29 @@ func (b *casaVoiceBackend) Start(string) error {
 		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
 		return nil
 	}
+	settings := config.Get().CasaVoice
+	var relayClient *cv.Client
+	gate := "gate"
+	if settings.Live.Enabled {
+		mode, ok := parseGateMode(settings.Live.Gate)
+		if ok {
+			gate = settings.Live.Gate
+		}
+		b.over.setMode(mode)
+		relaySettings, usable := settings.RelaySettings()
+		if !usable {
+			b.post(event{kind: evError, code: "casa-voice-open", msg: "casa voice: invalid relay configuration"})
+			return nil
+		}
+		relayClient, err = cv.NewClient(cv.Config{URL: relaySettings.URL, DeviceID: relaySettings.DeviceID,
+			Token: relaySettings.Token, CertificateSHA256: relaySettings.CertificateSHA256})
+		if err != nil {
+			b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
+			return nil
+		}
+	} else {
+		b.over.setMode(gateConfirm)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err = b.beat(ctx, client)
 	cancel()
@@ -93,6 +158,20 @@ func (b *casaVoiceBackend) Start(string) error {
 	// (2026-12-09 and -10), from the microphones' own audio as from the chain's, and the provider
 	// answered the made-up word.
 	b.engine.Start(client, func(ctx context.Context) (cv.RealtimeSession, error) {
+		if settings.Live.Enabled {
+			hello := cv.RelayHello{Gate: gate, Firmware: layout.Version}
+			if b.dialRelay != nil {
+				return b.dialRelay(ctx, relayClient, hello)
+			}
+			session, err := cv.DialRelay(ctx, relayClient, hello)
+			if err != nil {
+				return nil, err
+			}
+			return engineRelay(session), nil
+		}
+		if b.dialWebRTC != nil {
+			return b.dialWebRTC(ctx, client, true)
+		}
 		return cv.DialWebRTC(ctx, client, true)
 	}, nil, false)
 	return nil
