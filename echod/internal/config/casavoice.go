@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"net/url"
 	"regexp"
 )
@@ -21,6 +22,18 @@ type CasaVoiceLive struct {
 	URL               string `json:"url,omitempty"`
 	Token             string `json:"token,omitempty"`
 	CertificateSHA256 string `json:"certificate_sha256,omitempty"`
+}
+
+func (c CasaVoice) MarshalJSON() ([]byte, error) {
+	type fields CasaVoice
+	var live *CasaVoiceLive
+	if c.Live != (CasaVoiceLive{}) {
+		live = &c.Live
+	}
+	return json.Marshal(struct {
+		fields
+		Live *CasaVoiceLive `json:"live,omitempty"`
+	}{fields: fields(c), Live: live})
 }
 
 func (c CasaVoice) RelaySettings() (CasaVoice, bool) {

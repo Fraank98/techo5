@@ -339,7 +339,8 @@ func KeepSecrets(c *Config, from Config) (reenter []string) {
 	keep(&c.CasaVoice.Token, from.CasaVoice.Token,
 		c.CasaVoice.URL == from.CasaVoice.URL && c.CasaVoice.DeviceID == from.CasaVoice.DeviceID, "Casa Voice's device token")
 	keep(&c.CasaVoice.Live.Token, from.CasaVoice.Live.Token,
-		c.CasaVoice.Live.URL == from.CasaVoice.Live.URL && c.CasaVoice.DeviceID == from.CasaVoice.DeviceID, "Casa Voice Live's device token")
+		c.CasaVoice.Live.URL == from.CasaVoice.Live.URL && c.CasaVoice.DeviceID == from.CasaVoice.DeviceID &&
+			c.CasaVoice.Live.CertificateSHA256 == from.CasaVoice.Live.CertificateSHA256, "Casa Voice Live's device token")
 	// The token is for this device's Home Assistant, which a settings file does not name: kept whole.
 	c.Realtime.MCPToken = from.Realtime.MCPToken
 	// go2rtc's login is in its address: the device's is kept only for the same server (scheme, host and
