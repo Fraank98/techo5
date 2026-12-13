@@ -2532,7 +2532,12 @@ func activeWakeWords(models []wake.Model, slots int) []string {
 // pageAsked is whether what was heard puts something on the screen that the answer should be left on
 // rather than covered by listening again: the clock asked back ("go home"), a camera, or - where the
 // screen opens the forecast on the words, which it does for Home Assistant's answers - the weather.
+// Never on a device without a screen: there the answer is only spoken, and ending the conversation
+// after it leaves a weather question with no follow-up.
 func pageAsked(heard string) bool {
+	if !hasScreen {
+		return false
+	}
 	lang := config.Get().Screen.Language
 	if triggers.AboutGoingHome(heard, lang) || triggers.AboutCamera(heard, lang) {
 		return true
