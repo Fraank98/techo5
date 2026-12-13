@@ -82,8 +82,23 @@ func Run(ctx context.Context) error {
 	// Everything the device remembers, put back in the order the components registered and before
 	// anything is listening: how the device behaves is not Home Assistant's business. Silent —
 	// restoring is not an event, so nothing chimes and nothing reaches the logbook.
-	component.Default().Restore(config.Get())
+	settings := config.Get()
+	var effective string
+	if layout.Board == "cannoli" {
+		var err error
+		effective, err = settings.Fingerprint()
+		if err != nil {
+			// A serializer error can quote a configuration value.
+			slog.Warn("cannot fingerprint settings at boot")
+		}
+	}
+	component.Default().Restore(settings)
 	slog.Info("state restored")
+	if layout.Board == "cannoli" {
+		if err := publishLoadedConfig("/run/techo5", config.LoadedSourceDigest(), effective); err != nil {
+			slog.Warn("loaded config proof unavailable", "err", err)
+		}
+	}
 
 	// A language split into variants left its devices saved under the old key: whoever set it chose
 	// the old content on purpose, and wakes up in it under the variant's own key. Since many set it
