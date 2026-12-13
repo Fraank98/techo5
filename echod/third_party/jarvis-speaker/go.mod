@@ -3,6 +3,7 @@ module github.com/Fraank98/jarvis-speaker
 go 1.27.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/pion/opus v0.1.1-0.20260806214105-56fe97fcac80
 	github.com/pion/webrtc/v4 v4.2.29
 	github.com/zaf/g711 v1.4.0

@@ -207,10 +207,17 @@ func (e *Engine) open(ctx context.Context, client FirstTurnClient, dial DialFunc
 		}
 	}
 
-	e.mu.Lock()
-	clip := append([]int16(nil), e.pre...)
-	e.pre = nil
-	e.mu.Unlock()
+	var clip []int16
+	if asr {
+		e.mu.Lock()
+		if gen != e.generation {
+			e.mu.Unlock()
+			session.Close()
+			return
+		}
+		clip, e.pre = e.pre, nil
+		e.mu.Unlock()
+	}
 	submitted := false
 	if asr && len(clip) > 0 {
 		var err error
@@ -505,7 +512,6 @@ func (e *Engine) ProviderEvent(raw map[string]any) {
 		e.audioActive = true
 		duck := e.music && !e.ducked
 		e.ducked = e.ducked || e.music
-		e.userSpeaking = e.userSpeaking
 		user := e.userSpeaking
 		e.mu.Unlock()
 		if duck {

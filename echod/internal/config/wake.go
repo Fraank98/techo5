@@ -101,6 +101,13 @@ type Stop struct {
 	// comparison. There is no separate switch because this is one.
 	Threshold float64 `json:"threshold"`
 
+	// PlayingThreshold is the score it has to reach while the speaker plays and the echo canceller runs,
+	// in place of the allowance taken off Threshold there (PlayingThresholdAt). Zero keeps that allowance.
+	// A device whose canceller leaves enough of the reply in the microphone for the word to be scored on
+	// needs the bar raised there rather than lowered, or the one word that ends a conversation is the word
+	// the device says to itself.
+	PlayingThreshold float64 `json:"playing_threshold,omitempty"`
+
 	// ID is the model listened for as the stop word: empty for the built-in "Stop" that comes with the
 	// daemon, which is the default, or a model from the same library as the wake words (#741), such as a
 	// "Stopp" of one's own trained on German voices. The threshold and everything the stop word does
@@ -122,6 +129,15 @@ func defaultStop() Stop {
 
 // Listening reports whether the stop word is being listened for.
 func (s Stop) Listening() bool { return s.Threshold < StopOff }
+
+// PlayingThresholdAt is the cutoff while the speaker plays. An unset PlayingThreshold keeps the old
+// formula, so a device that never set one behaves exactly as it did.
+func (s Stop) PlayingThresholdAt() float64 {
+	if s.PlayingThreshold > 0 {
+		return s.PlayingThreshold
+	}
+	return max(s.Threshold-DefaultPlayingSlack, MinWakeThreshold)
+}
 
 // ModelID is the model the stop word takes from the wake word library, empty for the built-in one:
 // what has to be kept on the device for it.

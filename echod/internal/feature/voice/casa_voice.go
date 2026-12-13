@@ -4,31 +4,81 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
 // casaVoiceBackend is the TECHO5 hardware/lifecycle adapter. Conversation
 // semantics live in jarvis-speaker's shared Engine and its conformance suite.
 type casaVoiceBackend struct {
-	post      func(event)
-	mu        sync.Mutex
-	client    *cv.Client
-	clientKey string
-	engine    *cv.Engine
-	acked     map[string]casaAck
+	post       func(event)
+	mu         sync.Mutex
+	client     *cv.Client
+	clientKey  string
+	engine     *cv.Engine
+	dialWebRTC func(context.Context, *cv.Client, bool) (cv.RealtimeSession, error)
+	dialRelay  func(context.Context, *cv.Client, cv.RelayHello) (cv.RealtimeSession, error)
+	acked      map[string]casaAck
+	over       overReply
+	// staleAudio is set from the moment the provider hears the user until its next reply begins: what
+	// still arrives in between belongs to the reply that was cut, and would open a false one. So would
+	// the packets a session sends as it opens, before any reply, and it is set from there too.
+	staleAudio atomic.Bool
 }
 
 type casaAck struct {
 	ok   bool
 	code string
 	at   time.Time
+}
+
+// relayEngineSession delivers transport.closed before exposing Closed to Engine.
+// Otherwise Engine's select may observe Closed first and leave its turn active.
+type relayEngineSession struct {
+	cv.RealtimeSession
+	events     chan map[string]any
+	done, stop chan struct{}
+	stopOnce   sync.Once
+}
+
+func engineRelay(session cv.RealtimeSession) *relayEngineSession {
+	s := &relayEngineSession{RealtimeSession: session, events: make(chan map[string]any),
+		done: make(chan struct{}), stop: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for {
+			select {
+			case <-s.stop:
+				return
+			case event := <-session.Events():
+				select {
+				case s.events <- event:
+				case <-s.stop:
+					return
+				}
+				if event["type"] == "transport.closed" {
+					return
+				}
+			}
+		}
+	}()
+	return s
+}
+
+func (s *relayEngineSession) Events() <-chan map[string]any { return s.events }
+func (s *relayEngineSession) Closed() <-chan struct{}       { return s.done }
+func (s *relayEngineSession) Close() {
+	s.stopOnce.Do(func() { close(s.stop); s.RealtimeSession.Close() })
 }
 
 func newCasaVoice(post func(event)) *casaVoiceBackend {
@@ -67,6 +117,29 @@ func (b *casaVoiceBackend) Start(string) error {
 		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
 		return nil
 	}
+	settings := config.Get().CasaVoice
+	var relayClient *cv.Client
+	gate := "gate"
+	if settings.Live.Enabled {
+		mode, ok := parseGateMode(settings.Live.Gate)
+		if ok {
+			gate = settings.Live.Gate
+		}
+		b.over.setMode(mode)
+		relaySettings, usable := settings.RelaySettings()
+		if !usable {
+			b.post(event{kind: evError, code: "casa-voice-open", msg: "casa voice: invalid relay configuration"})
+			return nil
+		}
+		relayClient, err = cv.NewClient(cv.Config{URL: relaySettings.URL, DeviceID: relaySettings.DeviceID,
+			Token: relaySettings.Token, CertificateSHA256: relaySettings.CertificateSHA256})
+		if err != nil {
+			b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
+			return nil
+		}
+	} else {
+		b.over.setMode(gateConfirm)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err = b.beat(ctx, client)
 	cancel()
@@ -74,9 +147,33 @@ func (b *casaVoiceBackend) Start(string) error {
 		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
 		return nil
 	}
+	// A follow-up finds the session open and starts nothing: what the filter knows of it still holds.
+	if b.engine.VoiceState() == "idle" {
+		b.over.begin()
+		b.staleAudio.Store(true)
+	}
+	// The first sentence goes to the provider as audio, as every one after it does, and not as text from
+	// the paired recognizer. That one fused the name with the word after it: "Jarvis, mi dai la ricetta"
+	// came back as "mi smidai", "li smide", "chismire" and "Jarvis-Suita" in four conversations in a row
+	// (2026-12-09 and -10), from the microphones' own audio as from the chain's, and the provider
+	// answered the made-up word.
 	b.engine.Start(client, func(ctx context.Context) (cv.RealtimeSession, error) {
+		if settings.Live.Enabled {
+			hello := cv.RelayHello{Gate: gate, Firmware: layout.Version}
+			if b.dialRelay != nil {
+				return b.dialRelay(ctx, relayClient, hello)
+			}
+			session, err := cv.DialRelay(ctx, relayClient, hello)
+			if err != nil {
+				return nil, err
+			}
+			return engineRelay(session), nil
+		}
+		if b.dialWebRTC != nil {
+			return b.dialWebRTC(ctx, client, true)
+		}
 		return cv.DialWebRTC(ctx, client, true)
-	}, nil, true)
+	}, nil, false)
 	return nil
 }
 
@@ -85,32 +182,89 @@ func (b *casaVoiceBackend) Audio(frame []byte) error {
 	for i := range pcm {
 		pcm[i] = int16(binary.LittleEndian.Uint16(frame[2*i:]))
 	}
-	return b.engine.Audio(pcm)
+	send, heard := b.over.filter(pcm, b.engine.VoiceState() == "speaking")
+	switch heard {
+	case overSound:
+		slog.Info("casa voice: checking speech over the reply")
+	case overUser:
+		// The provider has not heard the user yet and goes on sending the reply: what is left of it is
+		// dropped, as it is when the provider is the one that hears them.
+		slog.Info("casa voice: speech over the reply heard here")
+		b.interruptReply()
+		b.post(event{kind: evBargeIn})
+	case overNoise:
+		slog.Info("casa voice: the sound over the reply was not speech")
+	}
+	if len(send) == 0 {
+		return nil
+	}
+	return b.engine.Audio(send)
 }
 
-// End completes only the buffered first-turn capture. Once live, provider VAD
-// owns follow-ups and barge-in; Engine.End intentionally has no live effect.
-func (b *casaVoiceBackend) End() error {
-	b.engine.End()
-	return nil
+// End has nothing to end: the provider's voice detection owns every turn, the first included, and
+// the microphones go on reaching it.
+func (b *casaVoiceBackend) End() error { return nil }
+
+func (b *casaVoiceBackend) interruptReply() {
+	b.staleAudio.Store(true)
+	b.over.interrupt()
 }
 
 func (b *casaVoiceBackend) Stop() error {
+	slog.Info("casa voice: stop requested by the device")
 	b.engine.Stop("user")
 	return nil
 }
 
 func (b *casaVoiceBackend) engineEvent(e cv.EngineEvent) {
+	if e.Kind != cv.EventAudio && e.Kind != cv.EventRTPAudio {
+		slog.Info("casa voice: engine event", "kind", e.Kind, "state", e.State, "action", e.Action,
+			"reason", e.Reason, "code", e.Code, "heard", e.Text, "stale", b.staleAudio.Load())
+	}
 	switch e.Kind {
+	case cv.EventSession:
+		led.SetEchoPhase(led.EchoConnecting)
+	case cv.EventRTPAudio:
+		b.over.sending()
+	case cv.EventStop:
+		led.SetEchoPhase(led.EchoIdle)
 	case cv.EventAudio:
+		if b.staleAudio.Load() {
+			return
+		}
+		led.FeedEchoLevel(e.Audio)
 		b.post(event{kind: evStreamAudio, audio: e.Audio})
+	case cv.EventPlayback:
+		switch e.Action {
+		case "started":
+			b.over.playbackStarted()
+			b.staleAudio.Store(false)
+		case "cleared", "stopped":
+			b.staleAudio.Store(true)
+		}
 	case cv.EventHeard:
 		b.post(event{kind: evHeard, text: e.Text})
 	case cv.EventReplyText:
 		b.post(event{kind: evReplyText, text: e.Text, spoken: e.Spoken})
 	case cv.EventStreamEnd:
 		b.post(event{kind: evStreamEnd})
+	case cv.EventState:
+		switch e.State {
+		case "listening":
+			led.SetEchoPhase(led.EchoListening)
+		case "user_speaking":
+			led.SetEchoPhase(led.EchoUserSpeaking)
+		case "thinking":
+			led.SetEchoPhase(led.EchoThinking)
+		case "speaking":
+			led.SetEchoPhase(led.EchoSpeaking)
+		}
+		if e.State == "user_speaking" {
+			b.interruptReply()
+			b.post(event{kind: evBargeIn})
+		}
 	case cv.EventRunEnd:
+		led.SetEchoPhase(led.EchoIdle)
 		b.post(event{kind: evRunEnd})
 	case cv.EventError:
 		b.post(event{kind: evError, code: e.Code, msg: e.Message})

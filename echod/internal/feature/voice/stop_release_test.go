@@ -72,3 +72,27 @@ func TestStopWithNothingSoundingLetsGoOfTheHeldLight(t *testing.T) {
 		})
 	}
 }
+
+// The stop word during the follow-up listening window cancels the open turn even though the reply
+// has finished and nothing is sounding, rather than falling through to the held wake light or idle.
+func TestStopWordCancelsAFollowUpWithNothingSounding(t *testing.T) {
+	_, released, _ := stopRoom(t, false)
+	c := idleTurn(t)
+	c.followUp = true
+	c.enter(phaseListening)
+	v := &Voice{turn: c}
+
+	v.Interrupt()
+
+	select {
+	case e := <-c.events:
+		if e.kind != evCancel {
+			t.Fatalf("the turn was sent %v, want a cancel", e.kind)
+		}
+	default:
+		t.Fatal("the stop word did not cancel the follow-up turn")
+	}
+	if *released != 0 {
+		t.Errorf("let go of the wake light %d times, want 0", *released)
+	}
+}

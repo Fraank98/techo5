@@ -120,6 +120,13 @@ func (c *contest) commandCrossed(margin float64) bool {
 	return true
 }
 
+// v6Heard is how long before V6 accepts the word the sentence it opens began. V6 confirms after the
+// word and often after the request: 2.3 and 2.55 s after the first sound of "Jarvis, mi dai la ricetta
+// della carbonara" said in one breath (measured 2026-12-11 and -12). A reach of 2 s sent the provider
+// "-vis, mi dai", and it answered something else both times. Under what the microphones hold
+// (mic.Held) with mic.History on top.
+const v6Heard = 2750 * time.Millisecond
+
 // wakeHeard is a wake word the engine heard in slot (routeTurn).
 func (d *Detect) wakeHeard(slot int) {
 	at := time.Now()
@@ -133,7 +140,7 @@ func (d *Detect) wakeHeard(slot int) {
 			// V6 confirms after the word and often after the first request words.
 			// Open with enough history for the complete utterance, rather than
 			// starting Realtime's audio at the delayed confirmation.
-			voice.Get().WokeAt(slot, time.Now().Add(-2*time.Second))
+			voice.Get().WokeAt(slot, time.Now().Add(-v6Heard))
 			return
 		}
 		nearest.Get().Woke(slot)

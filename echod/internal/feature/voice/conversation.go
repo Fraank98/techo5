@@ -90,6 +90,7 @@ const (
 	evTimeout                         // Home Assistant never closed the run
 	evPending                         // a turn held back for the last one to close has waited long enough
 	evPlaying                         // the reply (event.reply) has audio, so the pipeline owes nothing more
+	evBargeIn                         // the device or provider heard the user speak over the reply (Casa Voice)
 	evContinue                        // Home Assistant wants the answer to a question it just asked
 	evSpeaking                        // VAD detected speech has started
 	evSpokeEnd                        // the device heard the speaker finish; text is the turn's id
@@ -722,6 +723,19 @@ func (c *conversation) turnEvent(e event) {
 			c.think()
 		}
 
+	case evBargeIn:
+		// The provider kept its session open and stopped speaking when it heard the user: the reply is cut
+		// where it is and the same session goes on listening, without a new connection.
+		if _, casa := c.be.(*casaVoiceBackend); !casa || c.phase != phaseReplying {
+			return
+		}
+		slog.Info("the user spoke over the reply", "slot", c.slot+1)
+		c.sound.Silence()
+		c.pending = &nextTurn{slot: c.slot, followUp: true, rtResume: true}
+		c.turn.Cancels(activity.Interrupted)
+		c.idle("interrupted", activity.Canceled)
+		c.startPending()
+
 	case evLookHere:
 		if c.phase != phaseIdle {
 			c.lookHere = true
@@ -839,7 +853,7 @@ func (c *conversation) turnEvent(e event) {
 		// Realtime voice is answered by the model that heard the audio, whatever its transcript was
 		// taken for, and the transcript can come after the answer has begun: only nothing heard at all
 		// is a mistake there.
-		_, rt := c.be.(*rtBackend)
+		rt := isRealtime(c.be)
 		if c.woke && c.phase != phaseIdle && onlyNoise(e.text) && (!rt || e.text == "") {
 			slog.Info("heard only what noise is written as; the wake was a mistake", "slot", c.slot+1)
 			slot, opened := c.slot, c.opened
@@ -1193,6 +1207,24 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	}
 
 	if c.phase != phaseIdle {
+		// Casa Voice holds one session for the whole conversation, and the wake word said over a reply is
+		// the same interruption the provider makes itself when it hears the user (evBargeIn): the reply is
+		// cut and the next turn goes on in the session already open. Stopping that session and dialing
+		// another one a second later is what the server refuses (HTTP 429), which ends the turn as a failure
+		// the room sees as a red ring and a sound.
+		if casa, ok := c.be.(*casaVoiceBackend); ok && slot == c.slot && !n.continued {
+			slog.Info("the wake word interrupted the reply; the session stays open", "was", c.phase, "slot", slot+1)
+			// The provider has not heard the user yet and goes on sending the reply, as when what is said
+			// over it is heard here first (casaVoiceBackend.Audio): played, it opens the reply again.
+			casa.interruptReply()
+			c.sound.Silence()
+			c.pending = &nextTurn{slot: c.slot, followUp: true, rtResume: true}
+			c.turn.Cancels(activity.Interrupted)
+			c.idle("interrupted", activity.Canceled)
+			c.startPending()
+			return false
+		}
+
 		slog.Info("conversation interrupted", "was", c.phase, "from", c.slot+1, "slot", slot+1)
 		c.sound.Silence()
 		// A wake sound played at the word (#727) and still sounding has just been cut with the rest: the
@@ -1393,7 +1425,11 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	if !n.chimed.IsZero() {
 		history = sinceChime(history, max(c.now().Sub(n.chimed), 0))
 	}
-	c.startAudio(slot, n.followUp, hadAudio(n), history, afterAsk, n.chimed)
+	// Casa Voice's session has had the microphones all along (think), so a follow-up on it has no
+	// history the provider lacks: sent again, it is 250 ms said twice inside what the user is saying
+	// over the reply.
+	_, casa := c.be.(*casaVoiceBackend)
+	c.startAudio(slot, n.followUp, hadAudio(n) || casa && n.rtResume, history, afterAsk, n.chimed)
 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
 	// anyone said it.
 	slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
@@ -1470,10 +1506,24 @@ func deviceEnds(be backend, followUp bool) bool {
 	return !followUp && !config.Get().Microphone.PipelineEnds
 }
 
+// isRealtime is whether the provider of be hears the audio and decides by itself when the user has
+// finished, so a transcript never ends the turn: realtime voice and Casa Voice.
+func isRealtime(be backend) bool {
+	switch be.(type) {
+	case *rtBackend, *casaVoiceBackend:
+		return true
+	}
+	return false
+}
+
 // think stops sending audio. The same animation turned around says the device has stopped listening
 // and is waiting on an answer, which is a different thing to be doing and looks like one.
 func (c *conversation) think() {
-	c.stopStreaming()
+	// Casa Voice's provider detects speech for every turn, so the microphone stays open through thinking
+	// and the reply: it is how the user speaks over it.
+	if _, casa := c.be.(*casaVoiceBackend); !casa {
+		c.stopStreaming()
+	}
 	c.enter(phaseThinking)
 	c.arm(wakeword.MaxThink(c.slot))
 	if !config.Quiet() {
@@ -1503,7 +1553,11 @@ func (c *conversation) speak(url string) { c.speakReply(url, false, false) }
 // cushion a streamed one plays through, when early. offered is a reply fetched while Home Assistant is
 // still writing it (Early, from the offer), whose failure says nothing about the url.
 func (c *conversation) speakReply(url string, early, offered bool) {
-	c.stopStreaming()
+	// Casa Voice keeps the microphone open through the reply: the provider hears the user over it and
+	// is the one that decides to stop talking (evBargeIn).
+	if _, casa := c.be.(*casaVoiceBackend); !casa {
+		c.stopStreaming()
+	}
 	c.enter(phaseReplying)
 	c.replies++
 	id := c.replies
@@ -2478,7 +2532,12 @@ func activeWakeWords(models []wake.Model, slots int) []string {
 // pageAsked is whether what was heard puts something on the screen that the answer should be left on
 // rather than covered by listening again: the clock asked back ("go home"), a camera, or - where the
 // screen opens the forecast on the words, which it does for Home Assistant's answers - the weather.
+// Never on a device without a screen: there the answer is only spoken, and ending the conversation
+// after it leaves a weather question with no follow-up.
 func pageAsked(heard string) bool {
+	if !hasScreen {
+		return false
+	}
 	lang := config.Get().Screen.Language
 	if triggers.AboutGoingHome(heard, lang) || triggers.AboutCamera(heard, lang) {
 		return true

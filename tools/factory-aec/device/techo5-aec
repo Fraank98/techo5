@@ -1,0 +1,13 @@
+#!/bin/sh
+# echod gives the helper one second to answer, so it must start without unpacking anything: the
+# chain is kept unpacked on userdata. A chain installed into /run for one boot takes precedence.
+if [ "${1:-}" = --factory ]; then
+    for dir in /run/factory-aec /data/techo5-linux/factory-aec; do
+        [ -x "$dir/launch" ] || continue
+        gain=$(cat "$dir/gain-db" 2>/dev/null || echo 0)
+        dump=$(cat "$dir/dump-mb" 2>/dev/null || echo 0)
+        exec "$dir/launch" "$dir/root" "$gain" "$dump" 2> /run/factory-aec.log
+    done
+    exit 1
+fi
+exec /usr/local/bin/techo5-aec.bin "$@" --gain-db 36

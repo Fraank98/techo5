@@ -123,6 +123,12 @@ type Player struct {
 	// held is how many more periods a lane that sounds louder than the media volume still counts, so
 	// the output level does not jump in the gaps of one reply (fill only).
 	held [2]int
+	// queueHold is the queue lane stopped where it is (HoldQueue). queueAt is how far under its level the
+	// lane is on its way down or back up, in dB, and queueHeld the periods it has been stopped for (fill
+	// only, both).
+	queueHold atomic.Bool
+	queueAt   float32
+	queueHeld int
 	// gainMu serializes amplifier writes and the saved gain reapplied when the stream starts.
 	gainMu sync.Mutex
 	gainDB int
@@ -1044,8 +1050,12 @@ func (p *Player) send(ctx context.Context, to io.Writer, buf []byte) error {
 
 // fill takes what is queued and pads the rest with silence.
 func (p *Player) fill(buf []byte) {
+	hold := p.queueHold.Load()
 	p.mu.Lock()
 	take := min(len(p.pending), period*Channels)
+	if hold && p.queueAt <= minDuck {
+		take = 0
+	}
 	chunk := p.pending[:take]
 	p.pending = p.pending[take:]
 	if len(p.pending) == 0 {
@@ -1071,6 +1081,7 @@ func (p *Player) fill(buf []byte) {
 		p.bell = nil
 	}
 	p.mu.Unlock()
+	p.holdQueue(chunk, hold)
 
 	// The queue emptied part way through this buffer, so silence is spliced into whatever was
 	// playing. At the end of a reply that is expected; repeatedly during one means audio is
@@ -1286,6 +1297,60 @@ func (p *Player) fill(buf []byte) {
 	for i, j := 0, 0; i < period*Channels; i, j = i+Channels, j+1 {
 		binary.LittleEndian.PutUint16(buf[i*2:], uint16(clamp16(p.lanes[0][j]*full*post)))
 		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(clamp16(right[j]*full*post)))
+	}
+}
+
+const (
+	// queueBack is where the queue lane starts from when a hold ends, in dB, and queueRise how fast it
+	// comes up from there, in dB a period: half a second in all. Coming back at once, the echo canceller
+	// let the reply through at the level of a voice for a moment, and that was taken for a sound over the
+	// reply and held it again, over and over; from -18 dB in 0.3 s it still did after a hold of a second;
+	// from -30 dB in 0.5 s it did not (Echo Dot 5th gen with the factory chain, 2026-12-09).
+	queueBack = -30
+	queueRise = 60 * float32(period) / Rate
+
+	// queueHoldLongest is how many periods a hold lasts with nobody ending it: 3 s. Whoever holds a reply
+	// decides within 2 s, and a reply stopped for good would keep the speaker for ever.
+	queueHoldLongest = 3 * Rate / period
+)
+
+// HoldQueue stops the queue lane where it is, or lets it go on from there: a reply waiting while the
+// device works out whether somebody is speaking over it, which loses none of it if nobody is. It is done
+// here, in the last samples before the card, so the room is quiet a ring later (Latency) however much is
+// queued. What is queued meanwhile waits behind what was stopped.
+func (p *Player) HoldQueue(on bool) { p.queueHold.Store(on) }
+
+// holdQueue takes one period of the queue lane down into a hold or back up out of one, across the
+// period so that neither is a click. Stopped, fill takes nothing from the queue and there is nothing here.
+func (p *Player) holdQueue(chunk []int16, hold bool) {
+	from := p.queueAt
+	switch {
+	case hold:
+		p.queueAt = minDuck
+		if p.queueHeld++; p.queueHeld > queueHoldLongest {
+			slog.Warn("the queue was held and never let go: playing on")
+			p.queueHold.Store(false)
+		}
+	case from < 0:
+		p.queueHeld = 0
+		from = max(from, queueBack)
+		p.queueAt = min(from+queueRise, 0)
+	default:
+		p.queueHeld = 0
+		return
+	}
+	if len(chunk) == 0 {
+		if !hold {
+			// Nothing was waiting: what is said next starts at its level.
+			p.queueAt = 0
+		}
+		return
+	}
+	linear := func(db float32) float32 { return float32(math.Pow(10, float64(db)/20)) }
+	a, b := linear(from), linear(p.queueAt)
+	for i := range chunk {
+		k := a + (b-a)*float32(i)/float32(len(chunk))
+		chunk[i] = int16(float32(chunk[i]) * k)
 	}
 }
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,10 @@ func Set() Writer { return store().Set() }
 // the file is overwritten on the next change.
 func LoadError() error { return current().err }
 
+// LoadedSourceDigest identifies the bytes successfully decoded by the process
+// store, not a later read of its backing file. It is empty on defaults or error.
+func LoadedSourceDigest() string { return store().sourceDigest }
+
 // LanguageAnnounce is what a language split just added to the menu, named as the menu names it,
 // empty when nothing moved: the start-up tells the owner once, in the language the device woke up
 // in, that this one can be chosen now too (screen.go).
@@ -82,6 +87,8 @@ type Store struct {
 
 	// was is the file as it was read, kept for the settings this build has no field for (unknown.go).
 	was map[string]any
+
+	sourceDigest string
 
 	// announceLang is what this Load's language move (screen.go) added to the menu, empty when
 	// nothing moved. Set while loading and read-only after, so it needs no lock.
@@ -121,6 +128,7 @@ func Load(path string) (*Store, error) {
 	st.c.rescaleNightLight()
 	st.announceLang = st.c.moveLanguage()
 
+	st.sourceDigest = fmt.Sprintf("%x", sha256.Sum256(b))
 	st.readable = true
 	return st, nil
 }
