@@ -1,42 +1,13 @@
 #!/bin/sh
-# The factory chain lives in /run, which a reboot empties. Its package stays on userdata and is
-# unpacked here the first time echod asks for it after a boot, so no boot hook has to win a race
-# with the daemon. Concurrent callers wait for the one unpacking it.
-PKG=/data/techo5-linux/factory-aec.tar.gz
-RUN=/run/factory-aec
-LOCK=/run/factory-aec.lock
-
-unpack() {
-    tmp=/run/factory-aec.new
-    rm -rf "$tmp" && mkdir -p "$tmp" && tar xzf "$PKG" -C "$tmp" || return 1
-    [ -e "$tmp/root/dev/urandom" ] || mknod "$tmp/root/dev/urandom" c 1 9 || return 1
-    chmod 666 "$tmp/root/dev/urandom"
-    mkdir -p "$tmp/root/proc/self" "$tmp/root/dump" && chmod 777 "$tmp/root/dump"
-    ln -sf /out/factory-aec "$tmp/root/proc/self/exe"
-    echo 0 > "$tmp/gain-db"
-    echo 0 > "$tmp/dump-mb"
-    rm -rf "$RUN" && mv "$tmp" "$RUN"
-}
-
-ready() {
-    [ -x "$RUN/launch" ] && return 0
-    [ -r "$PKG" ] || return 1
-    if mkdir "$LOCK" 2>/dev/null; then
-        unpack
-        status=$?
-        rm -rf /run/factory-aec.new
-        rmdir "$LOCK"
-        return $status
-    fi
-    n=0
-    while [ -d "$LOCK" ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
-    [ -x "$RUN/launch" ]
-}
-
+# echod gives the helper one second to answer, so it must start without unpacking anything: the
+# chain is kept unpacked on userdata. A chain installed into /run for one boot takes precedence.
 if [ "${1:-}" = --factory ]; then
-    ready || exit 1
-    gain=$(cat "$RUN/gain-db" 2>/dev/null || echo 0)
-    dump=$(cat "$RUN/dump-mb" 2>/dev/null || echo 0)
-    exec "$RUN/launch" "$RUN/root" "$gain" "$dump" 2> "$RUN/helper.log"
+    for dir in /run/factory-aec /data/techo5-linux/factory-aec; do
+        [ -x "$dir/launch" ] || continue
+        gain=$(cat "$dir/gain-db" 2>/dev/null || echo 0)
+        dump=$(cat "$dir/dump-mb" 2>/dev/null || echo 0)
+        exec "$dir/launch" "$dir/root" "$gain" "$dump" 2> /run/factory-aec.log
+    done
+    exit 1
 fi
 exec /usr/local/bin/techo5-aec.bin "$@" --gain-db 36
