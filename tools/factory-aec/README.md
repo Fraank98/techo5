@@ -19,3 +19,9 @@ tuning. The script stops if the factory file is not the one it was measured on.
 
 On the device the installer creates `/dev/urandom` and `/proc/self/exe` inside
 the chroot; no `/sys` entries are needed.
+
+`device/install.sh` installs the chain into `/run` for one boot.
+`device/install-persistent.sh` keeps it across reboots: the package is copied to
+`/data/techo5-linux/factory-aec.tar.gz` and the `techo5-aec` wrapper unpacks it
+into `/run/factory-aec` the first time echod asks for the factory canceller after
+a boot, with the diagnostic ring off (`dump-mb` 0).
