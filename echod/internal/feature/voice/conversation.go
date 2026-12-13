@@ -183,6 +183,7 @@ type conversation struct {
 	direct *direct
 	// realtime answers a slot chosen for realtime voice (realtime.go).
 	realtime *rtBackend
+	casa     *casaVoiceBackend
 	be       backend
 
 	source  *mic.Source
@@ -488,6 +489,7 @@ func newConversation(vs *esphome.VoiceSatellite) *conversation {
 	c.ha = ha{vs: vs, watch: c.startWatch, send: c.sendChannels}
 	c.direct = newDirect(c.post)
 	c.realtime = newRealtime(c.postSure)
+	c.casa = newCasaVoice(c.postSure)
 	c.be = c.ha
 
 	vs.OnPipelineEvent = c.pipeline
@@ -964,6 +966,8 @@ func (c *conversation) turnEvent(e event) {
 		if c.phase == phaseReplying {
 			slot := c.slot
 			_, rt := c.be.(*rtBackend)
+			_, casa := c.be.(*casaVoiceBackend)
+			continuous := rt || casa
 
 			// Continual conversation: the slot keeps listening after every reply, not only the ones Home
 			// Assistant asked to continue - as many times in a row as the slot allows. Realtime voice used to
@@ -972,7 +976,7 @@ func (c *conversation) turnEvent(e event) {
 			// conversation. Its pending turn is set before idle, which then keeps the session rather than
 			// closing it; every other pipeline's is set after, opening a turn of its own as before.
 			willFollow := c.followsReply(slot)
-			if rt && willFollow {
+			if continuous && willFollow {
 				c.pending = &nextTurn{slot: slot, followUp: true, rtResume: true}
 			}
 			c.idle("spoken", activity.Answered)
@@ -1125,10 +1129,8 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// billing: stop it. c.be is still the realtime backend here, kept across idle.
 	if n.rtResume {
 		defer func() {
-			if !started {
-				if rt, ok := c.be.(*rtBackend); ok {
-					_ = rt.Stop()
-				}
+			if !started && c.be != nil {
+				_ = c.be.Stop()
 			}
 		}()
 	}
@@ -1234,8 +1236,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// config reload between the reply and the follow-up): nothing reuses that session now, so stop it rather
 	// than leave it open and billing until its cap (#487).
 	if n.rtResume {
-		if _, ok := c.be.(*rtBackend); !ok && c.realtime != nil {
+		_, rt := c.be.(*rtBackend)
+		_, casa := c.be.(*casaVoiceBackend)
+		if !rt && c.realtime != nil {
 			_ = c.realtime.Stop()
+		}
+		if !casa && c.casa != nil {
+			_ = c.casa.Stop()
 		}
 	}
 	if !c.be.Ready() {
@@ -1584,7 +1591,9 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.lateRun = false
 
 	if was != phaseIdle {
-		if rt, ok := c.be.(*rtBackend); ok {
+		_, rt := c.be.(*rtBackend)
+		_, casa := c.be.(*casaVoiceBackend)
+		if rt || casa {
 			if c.pending != nil && c.pending.rtResume {
 				// Kept open for the follow-up (#487): the session goes on with the conversation in it,
 				// billed from when it opened, until the follow-up turn reuses it, or nothing is said and it
@@ -1592,7 +1601,7 @@ func (c *conversation) idle(why string, how activity.Ending) {
 			} else {
 				// Stopped here and now, never dropped with a full queue: a session left open goes on, and is
 				// billed, until its limit.
-				_ = rt.Stop()
+				_ = c.be.Stop()
 			}
 		} else {
 			c.send("stop", c.be.Stop)

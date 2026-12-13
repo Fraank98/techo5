@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/nearest"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
 // contestWindow is how far apart a wake word and a command word can cross and still be one thing said.
@@ -127,6 +129,13 @@ func (d *Detect) wakeHeard(slot int) {
 		return
 	}
 	if !hold {
+		if model, ok := d.engine.Loaded(slot); ok && model.Kind == wake.KindJarvisV6 {
+			// V6 confirms after the word and often after the first request words.
+			// Open with enough history for the complete utterance, rather than
+			// starting Realtime's audio at the delayed confirmation.
+			voice.Get().WokeAt(slot, time.Now().Add(-2*time.Second))
+			return
+		}
 		nearest.Get().Woke(slot)
 		return
 	}

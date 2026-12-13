@@ -59,6 +59,7 @@ type Config struct {
 	CamStream      CamStream      `json:"cam_stream,omitempty"`
 	Share          Share          `json:"share,omitempty"`
 	Realtime       Realtime       `json:"realtime,omitempty"`
+	CasaVoice      CasaVoice      `json:"casa_voice,omitempty"`
 	Tessera        Tessera        `json:"tessera,omitempty"`
 	WifiQuiet      WifiQuiet      `json:"wifi_quiet,omitempty"`
 	WifiBand       WifiBand       `json:"wifi_band,omitempty"`
@@ -136,6 +137,7 @@ func (w Writer) Remote() RemoteWriter                 { return RemoteWriter(w) }
 func (w Writer) CamStream() CamStreamWriter           { return CamStreamWriter(w) }
 func (w Writer) Share() ShareWriter                   { return ShareWriter(w) }
 func (w Writer) Realtime() RealtimeWriter             { return RealtimeWriter(w) }
+func (w Writer) CasaVoice() CasaVoiceWriter           { return CasaVoiceWriter(w) }
 func (w Writer) Tessera() TesseraWriter               { return TesseraWriter(w) }
 func (w Writer) WifiQuiet() WifiQuietWriter           { return WifiQuietWriter(w) }
 func (w Writer) WifiBand() WifiBandWriter             { return WifiBandWriter(w) }

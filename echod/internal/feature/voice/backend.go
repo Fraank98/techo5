@@ -87,6 +87,9 @@ func (c *conversation) backendFor(slot int) backend {
 	// A slot chosen for realtime voice is answered by it, whatever the brain: not ready (not set up, or
 	// the day's minutes used), the turn says so rather than going to another assistant unasked.
 	if w := config.Get().Wake.Words; slot >= 0 && slot < len(w) && w[slot].Realtime {
+		if config.Get().CasaVoice.Ready() {
+			return c.casa
+		}
 		return c.realtime
 	}
 	if config.Get().Brain.Direct() {
@@ -105,7 +108,7 @@ func (c *conversation) onHA() bool {
 // it: the device's own, not Home Assistant's run.
 func (c *conversation) stopsAtOnce() bool {
 	switch c.be.(type) {
-	case *direct, *rtBackend:
+	case *direct, *rtBackend, *casaVoiceBackend:
 		return true
 	}
 	return false
