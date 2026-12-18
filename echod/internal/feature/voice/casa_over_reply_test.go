@@ -2,6 +2,7 @@ package voice
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
@@ -238,6 +239,30 @@ func TestMusicUnderATurnKeepsNothingBack(t *testing.T) {
 	send, h := o.filter(frameAt(voiceLevel), false)
 	if h != overNoise || len(send) != (fed+1)*mic.FrameSamples {
 		t.Fatalf("the reply ending under a voice: settled %v, %d samples sent, want %d frames", h, len(send), fed+1)
+	}
+}
+
+func TestOpeningKeepsSpeechAndQuietOnsets(t *testing.T) {
+	for _, name := range []string{"short syllable", "soft onset", "no second sound", "internal pause"} {
+		t.Run(name, func(t *testing.T) {
+			history := make([]int16, 100*mic.FrameSamples)
+			history[0] = 8000
+			if name != "no second sound" {
+				history = append(history, frameAt(voiceLevel)...)
+			}
+			switch name {
+			case "short syllable":
+				copy(history, frameAt(voiceLevel))
+			case "soft onset":
+				history[49*mic.FrameSamples] = 30
+			case "internal pause":
+				copy(history[mic.FrameSamples:], frameAt(voiceLevel))
+			}
+			want := slices.Clone(history)
+			if !slices.Equal(compactOpening(history), want) {
+				t.Fatal("opening changed without an isolated impulse and a quiet gap")
+			}
+		})
 	}
 }
 

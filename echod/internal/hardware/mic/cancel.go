@@ -87,6 +87,12 @@ type canceller struct {
 	engine string
 	path   *speakerPath
 
+	// handed is what process last gave the helper. fed is that for the block apply just ran, when
+	// something was playing and the helper is the factory chain, and nil for any other block: the
+	// fixed path with the speaker still in it, for whoever listens before the chain (ListenBefore).
+	// Both are good until the next block.
+	handed, fed []int16
+
 	// always keeps the helper running with nothing playing. The factory chain is a whole voice front
 	// end, with noise reduction and leveling of its own, so what it hands back during a reply is some
 	// 40 dB over the mix: a voice that crossed the end of a reply changed level mid-word, and the
@@ -265,6 +271,7 @@ func (c *canceller) setEngine(name string) string {
 // process runs one block through whichever engine is on. A helper that has died is dropped for
 // the built-in filter, once, with a log line.
 func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
+	c.handed = nil
 	if c.ext != nil {
 		if c.ext.Healthy() {
 			input := mic
@@ -273,6 +280,7 @@ func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
 			}
 			out, err := c.ext.Process(input, ref)
 			if err == nil {
+				c.handed = input
 				return out, c.ext.ERLE(), nil
 			}
 			slog.Warn("echo cancellation helper failed, using the built-in filter", "engine", c.engine, "err", err)
@@ -297,6 +305,7 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		c.ref = make([]int16, n)
 	}
 	c.ref = c.ref[:n]
+	c.fed = nil
 	referenceInto(raw, c.ref)
 
 	switch {
@@ -330,6 +339,9 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 	if err != nil {
 		slog.Error("echo cancellation failed", "err", err)
 		return nil
+	}
+	if c.always {
+		c.fed = c.handed
 	}
 	erle := int64(erleDB * 1000)
 	c.erle.Store(erle)

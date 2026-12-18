@@ -193,6 +193,14 @@ func slackFor(slot int, canceling, onCall, ringing bool) bool {
 	return true
 }
 
+// stopOverSpeech is whether the stop word is judged by its own threshold for playing: while the
+// speaker plays, and in a turn opened after a reply with no wake word, where a stop is said to what
+// was just heard. A stop there scored 0.63 against the quiet room's 0.70 a moment after a reply was
+// talked over, and the assistant answered it instead of going quiet.
+func stopOverSpeech(slack, followingUp bool, playing float64) bool {
+	return playing > 0 && (slack || followingUp)
+}
+
 // settleTail is how long past the unmute sound detections stay held: the echo of its last notes,
 // and the canceller letting go of them.
 const settleTail = 300 * time.Millisecond
@@ -234,12 +242,16 @@ func newDetect() *Detect {
 		onCall := phone.Get().Busy() && !phone.Get().State().Waiting
 		return slackFor(slot, mic.Get().Canceling(), onCall, ring.IsSounding())
 	}
+	// The stop word is heard ahead of the canceller too while the assistant speaks, which is when it is
+	// said over a reply. Music, with a turn listening over it or none, is left to what comes after the
+	// canceller: its lyrics are in what comes before.
+	e.StopBefore = func() bool { return voice.Get().Replying() }
 	e.Threshold = func(slot int) float64 {
 		stop := config.Get().Wake.Stop
 		// A stop word given a threshold of its own for playing is judged by it there, as a wake word is
 		// (PlayingThresholdAt): the allowance below assumes the canceller leaves the word quieter, which on
 		// a device whose canceller leaves the reply itself audible is the wrong way round.
-		if slot == StopSlot && slack(slot) && stop.PlayingThreshold > 0 {
+		if slot == StopSlot && stopOverSpeech(slack(slot), voice.Get().FollowingUp(), stop.PlayingThreshold) {
 			return stop.PlayingThresholdAt()
 		}
 		return thresholdWithPlayback(slot, base, stop.Threshold, slack(slot), wakeword.PlayingThreshold)

@@ -262,3 +262,216 @@ func TestLiveTransportClosureReachesEngineBeforeClosed(t *testing.T) {
 	}
 	awaitValue(t, wrapped.Closed())
 }
+
+func TestLiveSilenceClosesTheRelayAndReleasesTheTurn(t *testing.T) {
+	c, relay, _, ready := openListeningRelay(t, nil)
+	start := time.Now()
+	c.turnEvent(ready)
+	select {
+	case at := <-c.deadline.C:
+		if elapsed := at.Sub(start); elapsed < 3*time.Second || elapsed > 3100*time.Millisecond {
+			t.Fatalf("silence expired after %v", elapsed)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("still listening after three seconds of silence")
+	}
+	c.turnEvent(event{kind: evTimeout})
+	awaitValue(t, relay.Closed())
+	if c.Phase() != phaseIdle || c.deadline != nil || c.casa.engine.VoiceState() != "idle" || c.pending != nil {
+		t.Fatal("silence left a session or follow-up active")
+	}
+}
+
+func TestLiveOpeningSpeechReachesTheRelayBeforeSilence(t *testing.T) {
+	// 224 frames were waiting at the second wake. The command straddles
+	// frame 150, where the old three-second deadline closed the socket.
+	soundingReply(t)
+	var initial []int16
+	for i := range 224 {
+		level := noiseLevel
+		if i >= 95 && i < 206 {
+			level = voiceLevel
+		}
+		initial = append(initial, frameAt(level)...)
+	}
+	c, _, delivered, ready := openListeningRelay(t, initial)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.turnEvent(ready)
+	until := c.liveUntil
+	if delay := until.Sub(now) - liveSilence; delay < 4100*time.Millisecond || delay > 4160*time.Millisecond {
+		t.Fatalf("opening must account for the last speech, not trailing noise: %v", delay)
+	}
+	now = now.Add(2300 * time.Millisecond)
+	c.turnEvent(event{kind: evHeard, text: "play some"})
+	if c.liveUntil != until {
+		t.Fatal("partial transcript shortened the time left for queued speech")
+	}
+	timeout := time.After(8 * time.Second)
+	for frames := 0; frames < 224; {
+		select {
+		case <-delivered:
+			frames++
+		case e := <-c.events:
+			c.turnEvent(e)
+		case <-c.deadline.C:
+			t.Fatalf("silence cut off the opening after %d of 224 frames", frames)
+		case <-timeout:
+			t.Fatal("relay stopped sending")
+		}
+	}
+}
+
+func TestLiveNoiseDoesNotExtendOpeningOrCarrySpeechAcrossSessions(t *testing.T) {
+	c := idleTurn(t)
+	liveTestConfig(t, config.CasaVoice{Live: config.CasaVoiceLive{Enabled: true}})
+	soundingReply(t)
+	o := &c.casa.over
+	o.begin()
+	for range 20 {
+		o.filter(frameAt(voiceLevel), false)
+	}
+	o.sending()
+	if o.speechDelay(true) == 0 {
+		t.Fatal("lost speech before the connection opened")
+	}
+	o.begin()
+	for range 224 {
+		o.filter(frameAt(noiseLevel), false)
+	}
+	o.sending()
+	if o.speechDelay(true) != 0 {
+		t.Fatal("non-speech or a previous session extended the silence window")
+	}
+}
+
+func openListeningRelay(t *testing.T, initial []int16) (*conversation, *cv.Relay, <-chan struct{}, event) {
+	t.Helper()
+	c := idleTurn(t)
+	delivered := make(chan struct{}, 224)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if _, _, err = conn.ReadMessage(); err != nil {
+			t.Error(err)
+			return
+		}
+		if err = conn.WriteJSON(map[string]string{"type": "ready", "session": "trial"}); err != nil {
+			t.Error(err)
+			return
+		}
+		for {
+			kind, _, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if kind == websocket.BinaryMessage {
+				delivered <- struct{}{}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	pin := sha256.Sum256(server.Certificate().Raw)
+	client, err := cv.NewClient(cv.Config{URL: server.URL, DeviceID: "device", Token: strings.Repeat("x", 32), CertificateSHA256: hex.EncodeToString(pin[:])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveTestConfig(t, config.CasaVoice{Live: config.CasaVoiceLive{Enabled: true}})
+	c.be = c.casa
+	c.enter(phaseListening)
+	c.arm(30 * time.Second)
+	t.Cleanup(c.disarm)
+	relay, err := cv.DialRelay(context.Background(), client, cv.RelayHello{Gate: "raw", Firmware: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(relay.Close)
+	c.casa.over.begin()
+	if len(initial) > 0 {
+		initial, _ = c.casa.over.filter(initial, false)
+	}
+	if !c.casa.engine.Start(nil, func(context.Context) (cv.RealtimeSession, error) {
+		return engineRelay(relay), nil
+	}, initial, false) {
+		t.Fatal("engine did not start")
+	}
+	e := awaitValue(t, c.events)
+	if e.kind != evLiveState || e.text != "listening" {
+		t.Fatalf("unexpected event: %+v", e)
+	}
+	return c, relay, delivered, e
+}
+
+func TestLiveDisconnectDrainsReplyWithoutReopeningTheSession(t *testing.T) {
+	for _, order := range []string{"missing stream end", "stream end first", "stream end last"} {
+		t.Run(order, func(t *testing.T) {
+			c := idleTurn(t)
+			liveTestConfig(t, config.CasaVoice{Live: config.CasaVoiceLive{Enabled: true}})
+			c.be = c.casa
+			c.turn = c.log.Begin(1, "", nextTurn{woke: true}.trigger())
+			c.enter(phaseReplying)
+			s := newStream(0, 0, 0)
+			c.reply = reply{id: 1, stream: s}
+			c.turnEvent(event{kind: evStreamAudio, audio: []byte{7, 0}})
+			c.turnEvent(event{kind: evPlaying, reply: 1})
+			if order == "stream end first" {
+				c.turnEvent(event{kind: evStreamEnd})
+				c.pending = &nextTurn{followUp: true, rtResume: true}
+			}
+			c.casa.engineEvent(cv.EngineEvent{Kind: cv.EventRunEnd})
+			c.turnEvent(awaitValue(t, c.events))
+			if !s.ended || c.Phase() != phaseReplying {
+				t.Fatal("terminal relay event must finish the stream and let buffered audio play")
+			}
+			if order == "stream end last" {
+				c.turnEvent(event{kind: evStreamEnd})
+			}
+			if chunk := <-s.chunks; len(chunk) != 2 || chunk[0] != 7 {
+				t.Fatal("lost the last audio")
+			}
+			if _, more := <-s.chunks; more {
+				t.Fatal("stream still open")
+			}
+			c.turnEvent(event{kind: evPlayed, at: time.Now()})
+			if c.Phase() != phaseIdle || c.pending != nil || c.deadline != nil {
+				t.Fatal("playback left the ring active or tried to resume the closed relay")
+			}
+		})
+	}
+}
+
+func TestLiveSpeechExtendsOnlyTheCurrentListeningWindow(t *testing.T) {
+	c := idleTurn(t)
+	liveTestConfig(t, config.CasaVoice{Live: config.CasaVoiceLive{Enabled: true}})
+	c.be = c.casa
+	c.enter(phaseReplying)
+	c.turnEvent(event{kind: evLiveState, text: "listening"})
+	if c.deadline != nil {
+		t.Fatal("started counting while the reply was still playing")
+	}
+	c.enter(phaseListening)
+	n := nextTurn{followUp: true, rtResume: true}
+	c.turn = c.log.Begin(1, "", n.trigger())
+	c.liveReady = true
+	if c.listenFor(n) != 3*time.Second {
+		t.Fatal("follow-up did not use the three-second window")
+	}
+	c.arm(time.Millisecond)
+	defer c.disarm()
+	c.turnEvent(event{kind: evLiveSpeech, text: "previous"})
+	awaitValue(t, c.deadline.C)
+	c.turnEvent(event{kind: evLiveSpeech, text: c.turn.ID()})
+	select {
+	case <-c.deadline.C:
+		t.Fatal("voice did not extend the deadline")
+	case <-time.After(20 * time.Millisecond):
+	}
+	c.turnEvent(event{kind: evLiveState, text: "thinking"})
+	if c.Phase() != phaseThinking {
+		t.Fatal("response preparation was treated as silence")
+	}
+}

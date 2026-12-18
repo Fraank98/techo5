@@ -118,6 +118,11 @@ func (b *casaVoiceBackend) Start(string) error {
 		return nil
 	}
 	settings := config.Get().CasaVoice
+	admit := func(ctx context.Context) error {
+		check, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return b.beat(check, client)
+	}
 	var relayClient *cv.Client
 	gate := "gate"
 	if settings.Live.Enabled {
@@ -139,13 +144,10 @@ func (b *casaVoiceBackend) Start(string) error {
 		}
 	} else {
 		b.over.setMode(gateConfirm)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err = b.beat(ctx, client)
-	cancel()
-	if err != nil {
-		b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
-		return nil
+		if err := admit(context.Background()); err != nil {
+			b.post(event{kind: evError, code: "casa-voice-open", msg: err.Error()})
+			return nil
+		}
 	}
 	// A follow-up finds the session open and starts nothing: what the filter knows of it still holds.
 	if b.engine.VoiceState() == "idle" {
@@ -159,6 +161,14 @@ func (b *casaVoiceBackend) Start(string) error {
 	// answered the made-up word.
 	b.engine.Start(client, func(ctx context.Context) (cv.RealtimeSession, error) {
 		if settings.Live.Enabled {
+			// While the heartbeat is outstanding, keep the opening in Engine's
+			// PCM buffer rather than blocking the 64-frame send queue.
+			if err := admit(ctx); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			hello := cv.RelayHello{Gate: gate, Firmware: layout.Version}
 			if b.dialRelay != nil {
 				return b.dialRelay(ctx, relayClient, hello)
@@ -249,6 +259,9 @@ func (b *casaVoiceBackend) engineEvent(e cv.EngineEvent) {
 	case cv.EventStreamEnd:
 		b.post(event{kind: evStreamEnd})
 	case cv.EventState:
+		if config.Get().CasaVoice.Live.Enabled && (e.State == "listening" || e.State == "thinking" || e.State == "speaking") {
+			b.post(event{kind: evLiveState, text: e.State})
+		}
 		switch e.State {
 		case "listening":
 			led.SetEchoPhase(led.EchoListening)

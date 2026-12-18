@@ -15,6 +15,7 @@ const (
 type temporalFunc func(age int) (float32, error)
 
 type phoneticGate struct {
+	match                           Match
 	scores                          [5]float32
 	means                           [5]float64
 	filled, originalLeft, graceLeft int
@@ -56,6 +57,7 @@ func (g *phoneticGate) observe(score float32, primaryMean float64, above, candid
 					return false, err
 				}
 				if value >= temporalThreshold {
+					g.match = Match{primaryMean, g.means[4-age], value, age * 20}
 					g.originalLeft, g.graceLeft = 0, 0
 					return true, nil
 				}
@@ -87,6 +89,7 @@ func (g *phoneticGate) observe(score float32, primaryMean float64, above, candid
 	if value < temporalThreshold {
 		return false, nil
 	}
+	g.match = Match{primaryMean, g.means[4], value, 0}
 	g.graceLeft = 0
 	return true, nil
 }
@@ -106,6 +109,8 @@ type evidence interface {
 }
 
 type conversationGate struct {
+	rescueMatch                      Match
+	embedding, dialogue              float32
 	primary, phonetic                [9]float64
 	size                             int
 	tick, lastPeak, lastHit, retryAt int64
@@ -153,6 +158,7 @@ func (g *conversationGate) rescue(primaryMean, phoneticMean float64, temporal te
 			return false, err
 		}
 		if value >= .40 {
+			g.rescueMatch = Match{g.primary[4], slices.Max(g.phonetic[:]), value, age * 20}
 			return true, nil
 		}
 	}
@@ -195,6 +201,7 @@ func (g *conversationGate) observe(primaryMean, phoneticMean float64, verified b
 		hit = HitRescue
 	}
 	if hit != HitNone {
+		g.embedding, g.dialogue = embedding, dialogue
 		g.retryAt = -1
 		g.lastHit = g.tick
 	}
