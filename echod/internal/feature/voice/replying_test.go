@@ -211,6 +211,10 @@ func TestTheInterruptedRunsLastEventsAreNotTheNextTurns(t *testing.T) {
 func TestATurnRefusedBeforeItsRunStartsLeavesTheNextTurnHearing(t *testing.T) {
 	got := told(t)
 	c := streamedReply(t, got)
+	t.Cleanup(func() {
+		c.handle(event{kind: evCancel})
+		streams.Wait()
+	})
 	c.ha.ready = func() bool { return true }
 	c.ha.start = func(string) error { return nil }
 

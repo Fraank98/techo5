@@ -70,6 +70,7 @@ type Source struct {
 	aspActiveChanged func(config.ASPMode)
 	aspNotify        chan struct{} // wakes notifyASPActive; made with the first change
 	listeners        map[int]*listener
+	before           map[int]*listener // ListenBefore's
 	raw              map[int]chan []byte
 	next             int
 
@@ -326,6 +327,49 @@ func (s *Source) listenLocked(name string) (<-chan []int16, func()) {
 	}
 }
 
+// ListenBefore returns a channel of what the factory voice chain is handed while something plays,
+// before the chain has worked on it, and a function that stops the subscription. The chain takes the
+// speaker out of what Listen gives and wears down a short word said over it: five "stop"s said over
+// a reply came out of it as "Stoke" and scored 0.75 once, and 0.76 to 0.97 here. Nothing arrives
+// while nothing plays, or with another canceller.
+func (s *Source) ListenBefore(name string) (<-chan []int16, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	l := &listener{name: name, ch: make(chan []int16, 8)}
+	id := s.next
+	s.next++
+	if s.before == nil {
+		s.before = map[int]*listener{}
+	}
+	s.before[id] = l
+
+	return l.ch, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if was, ok := s.before[id]; ok {
+			delete(s.before, id)
+			close(was.ch)
+		}
+	}
+}
+
+// handBefore gives what the chain was handed to whoever listens before it, a copy of its own as
+// broadcast makes for the others. Held with mu.
+func (s *Source) handBefore(fed []int16) {
+	if fed == nil || len(s.before) == 0 {
+		return
+	}
+	fed = append([]int16(nil), fed...)
+	for _, l := range s.before {
+		select {
+		case l.ch <- fed:
+		default:
+			l.dropped++
+		}
+	}
+}
+
 // ListenRaw returns a channel of interleaved frames, all nine channels as the hardware gives them.
 // For characterising the array; the mono path is what detection and the pipeline use.
 func (s *Source) ListenRaw() (<-chan []byte, func()) {
@@ -498,6 +542,7 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 		if canceled := s.cancel.apply(raw, cancelInput(s.mixer, mics, frame)); canceled != nil {
 			frame = canceled
 		}
+		s.handBefore(s.cancel.fed)
 	}
 
 	// From here the frame belongs to whoever is handed it, so it is copied out of whatever produced

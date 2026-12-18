@@ -65,6 +65,27 @@ func closingExact(text string) bool {
 	return closings[strings.Join(closingSplit(text), " ")]
 }
 
+// stopsTalking is whether text is nothing but telling the assistant to stop, said once or over and
+// over: "stop", "Stop! Stop!", "ok basta". Anything else in it makes it a request: "stop the music"
+// is Home Assistant's.
+func stopsTalking(text string) bool {
+	words := closingSplit(text)
+	if len(words) > 8 {
+		return false
+	}
+	asked := false
+	for _, w := range words {
+		switch w {
+		case "stop", "basta", "fermati", "zitto", "silenzio":
+			asked = true
+		case "ok", "okay":
+		default:
+			return false
+		}
+	}
+	return asked
+}
+
 // closingSplit is text's words, case and punctuation aside.
 func closingSplit(text string) []string {
 	text = strings.ReplaceAll(strings.ToLower(text), "’", "'")

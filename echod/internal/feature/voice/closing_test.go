@@ -103,3 +103,38 @@ func TestAnEndedTurnForgetsTheClosing(t *testing.T) {
 		t.Error("an ended turn still carries its closing phrase")
 	}
 }
+
+func TestStopsTalking(t *testing.T) {
+	for text, want := range map[string]bool{
+		"stop": true, "Stop!": true, "Stop! Stop! Stop! Stop!": true, "Ok, basta.": true, "Fermati": true,
+		"": false, "Ok.": false, "Stop la musica": false, "Ferma la musica": false, "Basta così, grazie": false,
+		"Non costa tanto": false, "stop stop stop stop stop stop stop stop stop": false,
+	} {
+		if got := stopsTalking(text); got != want {
+			t.Errorf("stopsTalking(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// A stop the assistant only read, after it had spoken, ends the turn: on 2026-12-18 it answered one
+// instead, because the stop word had not been heard over its own reply.
+func TestABareStopHeardAfterAReplyEndsTheTurn(t *testing.T) {
+	c := thinkingTurn(t)
+	c.followUp = true
+	c.handle(event{kind: evHeard, text: "Stop."})
+	if c.phase != phaseIdle {
+		t.Errorf("still %v after a bare stop in a follow-up", c.phase)
+	}
+	c = thinkingTurn(t)
+	c.followUp = true
+	c.handle(event{kind: evHeard, text: "Stop la musica"})
+	if c.phase == phaseIdle {
+		t.Error("a request that begins with stop ended the follow-up")
+	}
+	// After a wake word the same word may be the start of a request for Home Assistant.
+	c = thinkingTurn(t)
+	c.handle(event{kind: evHeard, text: "Stop."})
+	if c.phase == phaseIdle {
+		t.Error("a stop heard in the turn a wake word opened ended it before Home Assistant answered")
+	}
+}

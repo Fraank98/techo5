@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/vad"
 )
@@ -99,6 +100,13 @@ type voiceDetector interface {
 
 var newVoiceDetector = func() voiceDetector { return vad.New() }
 
+// Each audio stream keeps its own recurrent state and partial 32 ms window.
+type voiceWindows struct {
+	ears    voiceDetector
+	unheard []int16
+	likely  float32
+}
+
 // overHeard is what a frame of microphone audio settles about a sound over the reply.
 type overHeard int
 
@@ -139,11 +147,7 @@ type overReply struct {
 	sure     int  // frames of sure voice since the reply's tail passed
 	last     int  // age at the last frame of likely voice with the reply held
 	user     bool // the user was heard over this reply, which is said once
-	// ears hears each sound from its start; unheard is what of it does not fill a window yet, and
-	// likely what ears made of the last window that did.
-	ears    voiceDetector
-	unheard []int16
-	likely  float32
+	voiceWindows
 	// kept is what has not been sent yet: the frames what is sent runs behind by, and all of a sound
 	// that is being weighed.
 	kept []int16
@@ -160,6 +164,10 @@ type overReply struct {
 	unsent bool
 	waited int
 	energy float64
+	// The Live relay plays the opening out at capture speed. Track the
+	// end of speech in that queue, excluding any trailing silence.
+	openingVoice voiceWindows
+	voiceEnd     int
 	// lead is the quiet that waits so far with no sound after it yet, the last lateAfter frames of it:
 	// what goes ahead of the first sound. spoken is that sound having come.
 	lead   []int16
@@ -181,6 +189,10 @@ func (o *overReply) begin() {
 	o.sounding, o.began, o.held, o.user, o.kept, o.late, o.calm = false, false, false, false, nil, 0, 0
 	o.interrupted, o.release = false, nil
 	o.unsent, o.waited, o.energy, o.lead, o.spoken = true, 0, 0, nil, false
+	o.openingVoice, o.voiceEnd = voiceWindows{}, 0
+	if config.Get().CasaVoice.Live.Enabled {
+		o.openingVoice.ears = newVoiceDetector()
+	}
 }
 
 func (o *overReply) interrupt() {
@@ -189,6 +201,17 @@ func (o *overReply) interrupt() {
 	o.release = append(o.release, o.kept...)
 	o.kept = nil
 	o.interrupted, o.sounding, o.began, o.held = true, false, false, false
+}
+
+// On connection only the voiced part of the opening needs to reach the
+// provider. Subsequent speech follows whatever audio is still ahead of it.
+func (o *overReply) speechDelay(opening bool) time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if opening {
+		return durationOf(o.voiceEnd)
+	}
+	return durationOf(o.late)
 }
 
 func (o *overReply) playbackStarted() {
@@ -205,8 +228,10 @@ func (o *overReply) sending() {
 		return
 	}
 	o.unsent = false
+	o.openingVoice = voiceWindows{}
 	level := math.Sqrt(o.energy / float64(max(o.waited, 1)))
 	slog.Info("casa voice: what waited for the session goes out", "ms", o.waited*1000/mic.Rate,
+		"voice_end_ms", o.voiceEnd*1000/mic.Rate,
 		"rmsdbfs", math.Round(20*math.Log10(max(level, 1)/32768)*10)/10)
 }
 
@@ -241,6 +266,14 @@ func (o *overReply) filter(pcm []int16, replying bool) (send []int16, heard over
 	switch {
 	case o.unsent:
 		send = o.fromFirstSound(send)
+		if o.openingVoice.ears != nil {
+			for at := 0; at < len(send); at += mic.FrameSamples {
+				end := min(at+mic.FrameSamples, len(send))
+				if o.openingVoice.hear(send[at:end]) >= voiceLikely {
+					o.voiceEnd = o.waited + end
+				}
+			}
+		}
 		o.late += len(send)
 		o.waited += len(send)
 		for _, s := range send {
@@ -254,6 +287,48 @@ func (o *overReply) filter(pcm []int16, replying bool) (send []int16, heard over
 	}
 	o.late = max(o.late+len(send)-len(pcm), 0)
 	return send, heard
+}
+
+// A single click in the history can make fromFirstSound queue seconds of
+// quiet before the wake. Keep the click itself and both margins. Only
+// compact a gap that is quiet sample by sample, never a pause after speech.
+func compactOpening(pcm []int16) []int16 {
+	const frame = mic.FrameSamples
+	first := -1
+	for at := 0; at+frame <= len(pcm); at += frame {
+		block := pcm[at : at+frame]
+		if rms(block) < lateLevel {
+			continue
+		}
+		if first < 0 {
+			// A burst spanning more than 2 ms can be the onset of a word.
+			lo, hi := frame, -1
+			for i, x := range block {
+				if x < -lateLevel || x > lateLevel {
+					lo, hi = min(lo, i), i
+				}
+			}
+			if hi < lo || hi-lo+1 > mic.Rate*2/1000 {
+				return pcm
+			}
+			first = at
+			continue
+		}
+		start := first + (1+lateAfter)*frame
+		end := at - 2*lateAfter*frame
+		if end <= start {
+			return pcm
+		}
+		for _, x := range pcm[start:end] {
+			if x < -lateLevel/2 || x > lateLevel/2 {
+				return pcm
+			}
+		}
+		out := make([]int16, 0, len(pcm)-(end-start))
+		out = append(out, pcm[:start]...)
+		return append(out, pcm[end:]...)
+	}
+	return pcm
 }
 
 // fromFirstSound is pcm from the first sound that waits for the session, with the lateAfter frames of
@@ -427,7 +502,7 @@ func (o *overReply) begins(frame int) {
 }
 
 // hear gives the voice detector one more frame and returns what it made of the last whole window.
-func (o *overReply) hear(pcm []int16) float32 {
+func (o *voiceWindows) hear(pcm []int16) float32 {
 	o.unheard = append(o.unheard, pcm...)
 	for len(o.unheard) >= vad.Window {
 		o.likely = o.ears.Step(o.unheard[:vad.Window])

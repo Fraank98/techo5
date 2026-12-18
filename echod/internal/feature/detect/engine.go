@@ -48,7 +48,8 @@ const (
 // own pipeline, and a detection has to say which one fired so the right pipeline runs. A slot with
 // no model is off, and all slots off is detection off — there is nothing else to switch.
 type Engine struct {
-	source *mic.Source
+	source  *mic.Source
+	v6Ready chan struct{}
 
 	mu sync.Mutex
 
@@ -65,6 +66,9 @@ type Engine struct {
 	// quiet is the microphones being cut: the backends are dropped while it holds. See Quiet.
 	quiet bool
 
+	// before hears the stop word ahead of the canceller while StopBefore says to (stopbefore.go).
+	before earBefore
+
 	// board is what the words have scored lately, for the setup page (board.go).
 	board board
 
@@ -75,6 +79,10 @@ type Engine struct {
 	// Threshold is asked for every score, so a change in Home Assistant takes effect at once. It is
 	// per slot because the models disagree on scale.
 	Threshold func(slot int) float64
+
+	// StopBefore reports whether the stop word is also listened for in what the canceller is handed.
+	// Nil is never.
+	StopBefore func() bool
 
 	// OnDetect runs on a detection, off the audio path.
 	OnDetect func(slot int)
@@ -203,6 +211,7 @@ const CandidateFor = 600 * time.Millisecond
 // New describes an engine. Nothing is built until Start.
 func New(slots int, source *mic.Source) *Engine {
 	return &Engine{
+		v6Ready:  make(chan struct{}, 1),
 		backends: map[wake.Kind]backend{},
 		spent:    map[wake.Kind]time.Duration{},
 		slots:    make([]slot, slots),
@@ -267,6 +276,9 @@ func (e *Engine) engineFor(k wake.Kind) (backend, error) {
 	b, err := build(k)
 	if err != nil {
 		return nil, err
+	}
+	if v6, ok := b.(*jarvisV6Backend); ok {
+		v6.notify = e.v6Ready
 	}
 	e.backends[k] = b
 	return b, nil
@@ -456,6 +468,8 @@ func (e *Engine) Listening() bool {
 func (e *Engine) Run(ctx context.Context) error {
 	frames, unlisten := e.source.Listen("wake")
 	defer unlisten()
+	before, unlistenBefore := e.source.ListenBefore("stop before the canceller")
+	defer unlistenBefore()
 
 	// The microphones produce fifty frames a second. Counting what arrives against what scoring costs
 	// says whether frames are being lost because this loop is slow or because it never sees them.
@@ -484,6 +498,14 @@ func (e *Engine) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-e.v6Ready:
+			e.dispatchV6()
+		case frame, ok := <-before:
+			if !ok {
+				before = nil
+				continue
+			}
+			e.hearBefore(frame)
 		case frame, ok := <-frames:
 			if !ok {
 				return errors.New("wake: the microphones stopped")
@@ -595,15 +617,8 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 	if e.OnFrame != nil {
 		e.OnFrame(frame)
 	}
-	if lost := framesLost(source); !e.lostPrimed {
-		// What the microphone lost before this engine's first frame is no hole in what it scores.
-		e.lostSeen, e.lostPrimed = lost, true
-	} else if lost != e.lostSeen {
-		if lost > e.lostSeen {
-			e.settleGap(lost-e.lostSeen, time.Now())
-		}
-		e.lostSeen = lost
-	}
+	e.checkGap(source)
+	e.before.after(frame, time.Now())
 
 	// Always feed. These are streaming models: a gap in the input is a gap in their history, and the
 	// next utterance gets scored from a cold state. The refractory below suppresses reporting, not
@@ -620,8 +635,33 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 			heard[k] = scores
 		}
 	}
-	e.dropFailed()
+	e.applyScores(heard, source)
+}
 
+// A confirmed result can arrive between microphone frames. Drain the current
+// backend under the same lock as score, without advancing any audio model.
+func (e *Engine) dispatchV6() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b, ok := e.backends[wake.KindJarvisV6].(*jarvisV6Backend)
+	if !ok || e.quiet {
+		return
+	}
+	e.checkGap(e.source)
+	scores, _ := b.drain()
+	e.applyScores(map[wake.Kind]map[string]float64{wake.KindJarvisV6: scores}, e.source)
+}
+
+func (e *Engine) checkGap(source *mic.Source) {
+	lost := framesLost(source)
+	if e.lostPrimed && lost > e.lostSeen {
+		e.settleGap(lost-e.lostSeen, time.Now())
+	}
+	e.lostSeen, e.lostPrimed = lost, true
+}
+
+func (e *Engine) applyScores(heard map[wake.Kind]map[string]float64, source *mic.Source) {
+	e.dropFailed()
 	now := time.Now()
 	for i := range e.slots {
 		s := &e.slots[i]
@@ -640,6 +680,9 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 				n := i
 				safe.Go("wake word ready", func() { e.OnReady(n) })
 			}
+		}
+		if i == StopSlot {
+			score = e.before.with(score, now)
 		}
 		e.judge(i, s, score, now, source)
 	}
@@ -839,6 +882,9 @@ var framesLost = func(s *mic.Source) uint64 { return s.DroppedBy("wake") }
 // room, which Home Assistant then answered (techo5-dot#72). Scoring goes on, so the models fill their
 // history again; the stop word stays free, since it has to stop a ring when told. Held with mu.
 func (e *Engine) settleGap(n uint64, now time.Time) {
+	if v6, ok := e.backends[wake.KindJarvisV6].(*jarvisV6Backend); ok && v6.worker != nil {
+		v6.gap()
+	}
 	until := now.Add(gapSettle)
 	for i := range e.slots {
 		if i == StopSlot || !e.slots[i].loaded {
@@ -903,6 +949,7 @@ func (e *Engine) Quiet(on bool) {
 			b.close()
 			delete(e.backends, k)
 		}
+		e.before = earBefore{}
 		// The new backend will be cold. Keep the choice of model, but none of
 		// the old backend's readiness, utterance, or refractory state.
 		for i, s := range e.slots {

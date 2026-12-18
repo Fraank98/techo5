@@ -122,3 +122,20 @@ func TestNoSlackForEndingACall(t *testing.T) {
 		}
 	}
 }
+
+// The stop word takes its threshold for playing in a turn opened after a reply too, and never when
+// none was set: an unset one keeps the old formula for the speaker alone.
+func TestTheStopWordIsJudgedAsOverTheSpeakerInAFollowUp(t *testing.T) {
+	for _, c := range []struct {
+		slack, followingUp bool
+		playing            float64
+		want               bool
+	}{
+		{false, false, .55, false}, {true, false, .55, true}, {false, true, .55, true}, {true, true, .55, true},
+		{true, false, 0, false}, {false, true, 0, false},
+	} {
+		if got := stopOverSpeech(c.slack, c.followingUp, c.playing); got != c.want {
+			t.Errorf("slack=%v followingUp=%v playing=%v: %v, want %v", c.slack, c.followingUp, c.playing, got, c.want)
+		}
+	}
+}

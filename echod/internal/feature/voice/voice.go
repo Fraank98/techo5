@@ -442,6 +442,15 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 // is.
 func (v *Voice) Busy() bool { return v.turn.Busy() }
 
+// FollowingUp reports whether the turn open now was opened without a wake word, after a reply. A
+// stop said there is said to what was just heard, so it is judged as one said over the speaker.
+func (v *Voice) FollowingUp() bool { return v.turn.following.Load() }
+
+// Replying reports whether the assistant is speaking its reply. The stop word is heard ahead of the
+// canceller only then (detect): while a turn listens over music, what comes before the canceller is
+// the song and the request being made, and scored 0.52 against 0.55 on "ferma la musica".
+func (v *Voice) Replying() bool { return v.turn.Phase() == phaseReplying }
+
 // Interruptible reports whether a wake word heard now takes the turn over: thinking or replying. While
 // listening, one is part of what is being said and is ignored (conversation.start).
 func (v *Voice) Interruptible() bool {

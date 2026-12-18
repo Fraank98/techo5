@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -111,6 +112,8 @@ const (
 	evScored                          // the peak a wake word reached (event.slot, event.peak)
 	evContested                       // the devices decided on a wake Home Assistant confirmed (event.gen, event.answer)
 	evPeerConfirmed                   // another device's wake was confirmed by Home Assistant (event.text)
+	evLiveState                       // the relay is ready to listen or is preparing a response
+	evLiveSpeech                      // speech in fresh microphone audio (text is the turn ID)
 )
 
 type event struct {
@@ -237,6 +240,10 @@ type conversation struct {
 	// between starting and canceling, and posting either is safe whichever it picks.
 	visible atomic.Int32
 
+	// following is followUp, published the same way: the stop word is judged differently in a turn
+	// opened without a wake word (detect).
+	following atomic.Bool
+
 	// Below here belongs to the run goroutine alone.
 	phase phase
 
@@ -248,6 +255,8 @@ type conversation struct {
 	claim     *led.Claim
 	stopAudio func()
 	deadline  *time.Timer
+	liveReady bool // the Live deadline measures silence, not connection setup
+	liveUntil time.Time
 
 	// holding is whether the turn has taken the speaker from a track, so that taking it twice or
 	// giving it back twice cannot happen however the turn ends.
@@ -461,6 +470,8 @@ type nextTurn struct {
 type reply struct {
 	url    string
 	stream *stream
+	// Casa Voice can disconnect while the speaker still has audio to play.
+	sessionEnded bool
 
 	// early is a reply fetched from url as it arrives, through the slot's Reply buffer (Streamed, or
 	// Early, where the url sent again at the end is the same reply).
@@ -708,6 +719,26 @@ func (c *conversation) turnEvent(e event) {
 			c.dropQuestion()
 		}
 
+	case evLiveState:
+		// Network playback can end well before the last sample reaches the speaker.
+		// Only evPlayed opens the next local listening window.
+		if c.be != c.casa || c.phase != phaseListening {
+			return
+		}
+		if e.text == "listening" {
+			c.liveReady = true
+			c.liveUntil = time.Time{}
+			c.extendLiveListening(c.casa.over.speechDelay(true))
+		} else {
+			c.enter(phaseThinking)
+			c.arm(wakeword.MaxThink(c.slot))
+		}
+
+	case evLiveSpeech:
+		if c.liveReady && c.phase == phaseListening && e.text == c.turn.ID() {
+			c.extendLiveListening(c.casa.over.speechDelay(false))
+		}
+
 	case evSpeaking:
 		if c.followUp && c.phase == phaseListening {
 			c.arm(wakeword.MaxListen(c.slot))
@@ -769,6 +800,11 @@ func (c *conversation) turnEvent(e event) {
 		}
 
 	case evHeard:
+		// A partial transcript is evidence of input, not a finished request.
+		// Give the provider time to respond without shortening queued speech.
+		if c.liveReady && c.phase == phaseListening && !c.followUp && strings.TrimSpace(e.text) != "" {
+			c.extendLiveListening(0)
+		}
 		if pageAsked(e.text) {
 			c.lookHere = true
 		}
@@ -795,6 +831,16 @@ func (c *conversation) turnEvent(e event) {
 			}
 		}
 		c.turn.Heard(e.text)
+
+		// A bare "stop" heard once the assistant has spoken ends the turn here. The stop word is often
+		// not heard while the speaker plays, and the assistant answers a stop it has only read as one
+		// more thing said to it. Not in the listening after a wake word, where "stop" may be the first
+		// word of a request for Home Assistant.
+		if (c.followUp || c.phase == phaseReplying) && stopsTalking(e.text) {
+			slog.Info("heard a stop, ending the turn", "slot", c.slot+1, "phase", c.phase)
+			c.turnEvent(event{kind: evCancel})
+			return
+		}
 
 		// A stop said to a ring is answered by the ring ending, here or by the stop word a moment
 		// before (#754): Home Assistant has no ring of the device's to stop, and "Stop" sent on to it
@@ -1009,6 +1055,13 @@ func (c *conversation) turnEvent(e event) {
 		// A reply is on its way or playing and owns the ring and the player until it has been heard.
 		if c.phase != phaseReplying {
 			c.idle("ended", activity.Answered)
+		} else if c.be == c.casa {
+			// A terminal relay event can arrive without a playback stop.
+			// Drain the buffered tail; evPlayed releases the speaker and ring.
+			c.reply.sessionEnded = true
+			if c.reply.stream != nil {
+				c.reply.stream.done()
+			}
 		}
 
 	case evPending:
@@ -1101,11 +1154,9 @@ func (c *conversation) turnEvent(e event) {
 	case evTimeout:
 		c.clearPending()
 
-		// Nobody spoke into a turn nobody asked for, which is how a follow-up is meant to end. Every
-		// other timeout is something failing: listening means Home Assistant stopped answering,
-		// thinking means its pipeline is slower than the slot allows for.
-		if c.followUp && c.phase == phaseListening {
-			slog.Info("nothing followed", "slot", c.slot+1)
+		// Silence after a Live wake is as normal as silence after a reply.
+		if c.phase == phaseListening && (c.followUp || c.liveReady) {
+			slog.Info("listening ended without speech", "slot", c.slot+1, "follow_up", c.followUp)
 			c.idle("nothing said", activity.NoSpeech)
 			return
 		}
@@ -1305,6 +1356,7 @@ func (c *conversation) start(n nextTurn) (started bool) {
 
 	c.slot = slot
 	c.followUp = n.followUp
+	c.following.Store(n.followUp)
 	c.woke = n.woke
 	c.asked = n.asked
 	c.opened = n.at
@@ -1340,7 +1392,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	//
 	// A wake word that chimed as it was heard, while the devices decided which of them answers, has
 	// had its sound (#727): a second would be heard as a second turn, and would land on the request.
+	var chimeRequested time.Time
 	if n.chimed.IsZero() {
+		chimeRequested = time.Now()
 		wakeChime(slot, n.followUp)
 	}
 	if !n.followUp {
@@ -1384,7 +1438,9 @@ func (c *conversation) start(n nextTurn) (started bool) {
 				gen := rt.generation()
 				c.send("start", func() error { return rt.startFrom(gen) })
 			}
-		} else {
+		} else if !n.rtResume || !liveVoice(be) {
+			// A resumed Live turn already has a session. A second queued
+			// Start could finish its heartbeat after the silence timeout.
 			c.send("start", func() error { return be.Start(asked) })
 		}
 	}
@@ -1394,6 +1450,12 @@ func (c *conversation) start(n nextTurn) (started bool) {
 
 	c.shown = State{}
 	c.enter(phaseListening)
+	if n.woke && liveVoice(be) && !n.at.IsZero() && !chimeRequested.IsZero() && !n.confirmed && !n.candidate {
+		// WokeAt backdates at for audio history. Only count time since the event was posted.
+		posted := n.at.Add(n.waited)
+		slog.Info("live wake timing", "to_chime_request_us", chimeRequested.Sub(posted).Microseconds(),
+			"to_listening_us", time.Since(posted).Microseconds())
+	}
 	c.turn.Listening()
 	c.reply = reply{}
 
@@ -1401,6 +1463,8 @@ func (c *conversation) start(n nextTurn) (started bool) {
 		c.claim.Play(led.LookFor(effect, c.phase.String()), c.ring.Base())
 	}
 
+	c.liveReady = n.rtResume && liveVoice(be)
+	c.liveUntil = time.Time{}
 	c.arm(c.listenFor(n))
 	// A wake word's turn opens a moment after the word was heard (the mute check, the ducking, the
 	// sound queued): the history covers that too.
@@ -1451,10 +1515,31 @@ func (n nextTurn) trigger() activity.Trigger {
 	return activity.Button
 }
 
+const liveSilence = 3 * time.Second
+
+func (c *conversation) extendLiveListening(delay time.Duration) {
+	window := delay + liveSilence
+	until := c.now().Add(window)
+	if until.After(c.liveUntil) {
+		c.liveUntil = until
+		c.deadline.Reset(window)
+	}
+}
+
+func liveVoice(be backend) bool {
+	_, casa := be.(*casaVoiceBackend)
+	return casa && config.Get().CasaVoice.Live.Enabled
+}
+
 // listenFor is how long a turn may listen. A follow-up gets its own, shorter, window when the slot
 // sets one: it was not asked for, so silence is a likely answer and holding the microphone open
 // through the full limit is what the wake word is there to avoid.
 func (c *conversation) listenFor(n nextTurn) time.Duration {
+	// On the first turn the relay's listening event replaces the connection
+	// deadline. After playback the same connection is already listening.
+	if c.liveReady {
+		return liveSilence
+	}
 	if n.followUp {
 		if d := wakeword.FollowUp(n.slot); d > 0 {
 			return d
@@ -1479,6 +1564,12 @@ func endpointSettings() endpoint.Settings {
 // have been an answer ("yes, thank you"), so a question asked back is still listened for.
 func (c *conversation) followsReply(slot int) bool {
 	asked := c.pending != nil && c.pending.followUp
+	if c.reply.sessionEnded {
+		if asked {
+			c.pending = nil
+		}
+		return false
+	}
 	if c.closing && (c.closingExact || !asked) {
 		if asked {
 			c.pending = nil
@@ -1640,6 +1731,7 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.replyingID.Store(0)
 	c.stopStreaming()
 	c.disarm()
+	c.following.Store(false)
 	c.closing, c.closingExact = false, false
 	// What comes now is past any turn: nothing is waiting on its own run's start.
 	c.lateRun = false
@@ -2270,7 +2362,10 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// The same when the device has been told to leave it to Home Assistant.
 	//
 	// The direct pipeline and realtime voice have nobody else to decide (deviceEnds).
-	acts := deviceEnds(be, followUp)
+	// The endpoint sees the wake word in the history. It must not move Live
+	// to thinking before the relay actually has a request.
+	live := liveVoice(be)
+	acts := !live && deviceEnds(be, followUp)
 	ep := endpoint.New(endpointSettings())
 	var sent int
 	var endpointAt float64
@@ -2386,9 +2481,14 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 			lbuf = encode(lbuf[:0], leveled)
 			c.sendHistory2(ctx, be.(ha), lbuf, buf)
 		} else {
+			if live && !followUp {
+				if opening := compactOpening(pre); len(opening) < len(pre) {
+					buf = encode(buf[:0], opening)
+				}
+			}
 			c.sendHistory(ctx, be, buf)
 		}
-		slog.Debug("sent audio history", "ms", len(pre)*1000/mic.Rate)
+		slog.Debug("sent audio history", "ms", len(buf)*1000/(2*mic.Rate))
 	}
 
 	// What the microphone actually sends is the input to speech recognition, and a quiet or clipped
@@ -2431,6 +2531,7 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 		}
 	}()
 
+	var speech voiceWindows
 	for {
 		select {
 		case <-ctx.Done():
@@ -2467,6 +2568,16 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 				c.sendAudio(be, buf)
 			}
 			see(frame)
+			// Use only new microphone frames, never pre-roll or the speaker.
+			// Live does not consistently send a speech-start event.
+			if live && c.Phase() == phaseListening {
+				if speech.ears == nil {
+					speech.ears = newVoiceDetector()
+				}
+				if speech.hear(frame) >= voiceLikely {
+					c.post(event{kind: evLiveSpeech, text: id})
+				}
+			}
 		}
 	}
 }
