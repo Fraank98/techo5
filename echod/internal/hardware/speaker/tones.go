@@ -107,6 +107,9 @@ var wakeTones = map[config.Tone][]Note{
 	config.ToneRise:  {{Freq: 659, Ms: 55}, {Freq: 880, Ms: 55}, {Freq: 1319, Ms: 110}},
 }
 
+// ToneSessionClose mirrors Chirp with falling notes to say the device is no longer listening.
+var ToneSessionClose = []Note{{Freq: 1175, Ms: 60}, {Freq: 784, Ms: 90}}
+
 // WakeTone is what a slot set to t sounds like.
 func WakeTone(t config.Tone) []Note { return wakeTones[t] }
 
