@@ -1036,6 +1036,9 @@ func (c *conversation) turnEvent(e event) {
 			// conversation. Its pending turn is set before idle, which then keeps the session rather than
 			// closing it; every other pipeline's is set after, opening a turn of its own as before.
 			willFollow := c.followsReply(slot)
+			// Passing through idle to open a follow-up is not the end of the conversation.
+			// Nor is a relay dropping the connection a reason to chime when its last audio drains.
+			closedHere := !willFollow && c.pending == nil && !c.reply.sessionEnded
 			if continuous && willFollow {
 				c.pending = &nextTurn{slot: slot, followUp: true, rtResume: true}
 			}
@@ -1044,6 +1047,9 @@ func (c *conversation) turnEvent(e event) {
 				c.pending = &nextTurn{slot: slot, followUp: true}
 			}
 			c.startPending()
+			if closedHere {
+				c.chimeClosed()
+			}
 		}
 
 	case evRunEnd:
@@ -1054,7 +1060,14 @@ func (c *conversation) turnEvent(e event) {
 		}
 		// A reply is on its way or playing and owns the ring and the player until it has been heard.
 		if c.phase != phaseReplying {
+			// Casa Voice's RUN_END is transport.closed, whether the transport failed or another
+			// device took the session. The relay does not say which, so neither should chime.
+			closedHere := c.be != c.casa && c.pending == nil &&
+				(c.shown.Reply != "" || c.followUp && c.shown.Heard == "")
 			c.idle("ended", activity.Answered)
+			if closedHere {
+				c.chimeClosed()
+			}
 		} else if c.be == c.casa {
 			// A terminal relay event can arrive without a playback stop.
 			// Drain the buffered tail; evPlayed releases the speaker and ring.
@@ -1111,12 +1124,17 @@ func (c *conversation) turnEvent(e event) {
 		}
 
 		// Nothing to write down: nobody spoke after the wake word, or not to this device. The chime and
-		// the red ring are for something failing, and nothing has: the turn ends quietly.
+		// the red ring are for something failing, and nothing has. Only a follow-up owes a
+		// sound to say it is no longer listening.
 		if e.code == errNoText {
 			slog.Info("nothing was said", "slot", c.slot+1, "follow-up", c.followUp)
 			slot, opened, mistaken := c.slot, c.opened, c.woke && c.phase != phaseIdle
+			closedHere := c.followUp && c.phase != phaseIdle
 			c.clearPending()
 			c.idle("nothing said", activity.NoSpeech)
+			if closedHere {
+				c.chimeClosed()
+			}
 			if mistaken {
 				Mistaken.Emit(Mistake{Slot: slot, Opened: opened})
 			}
@@ -1149,6 +1167,7 @@ func (c *conversation) turnEvent(e event) {
 		slog.Info("canceled", "phase", c.phase, "slot", c.slot+1, "sounding", sounding)
 		c.turn.Cancels(activity.Stopped)
 		c.idle("canceled", activity.Canceled)
+		// Stop and the action button already have a sound for a request dropped on purpose.
 		feedback.Canceled()
 
 	case evTimeout:
@@ -1158,6 +1177,7 @@ func (c *conversation) turnEvent(e event) {
 		if c.phase == phaseListening && (c.followUp || c.liveReady) {
 			slog.Info("listening ended without speech", "slot", c.slot+1, "follow_up", c.followUp)
 			c.idle("nothing said", activity.NoSpeech)
+			c.chimeClosed()
 			return
 		}
 
@@ -1951,8 +1971,23 @@ func (c *conversation) trouble() {
 	feedback.Failure()
 }
 
+// playCloseChime queues the closing sound; a test stands in for the speaker.
+var playCloseChime = (*speaker.Driver).Chime
+
+// chimeClosed runs once the turn has let go of the ring and the music. The chime has no claim to
+// hold either, or to wait for before listening for the wake word again. Keep it and the hardware
+// tail out of a confirmed wake's pre-ask history, just as for the device's other sounds.
+func (c *conversation) chimeClosed() {
+	if !wakeword.Tones(c.slot, false) {
+		return
+	}
+	notes := speaker.ToneSessionClose
+	playCloseChime(c.sound, notes)
+	c.quietAt = c.now().Add(speaker.Length(notes) + speaker.HardwareTail)
+}
+
 // quietSince is the latest time this device finished (or was still playing) a reply, an announcement,
-// or a failure tone, zero if none has sounded yet (#832).
+// or a tone, zero if none has sounded yet (#832).
 func (c *conversation) quietSince() time.Time {
 	if c.announcing.Load() > 0 || c.sound != nil && c.sound.Busy() {
 		return c.now()
