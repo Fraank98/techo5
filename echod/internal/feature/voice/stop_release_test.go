@@ -39,8 +39,8 @@ func sound(t *testing.T) {
 }
 
 // The stop word and the action button with nothing sounding let go of the wake light held after an
-// alarm (#161); with an alarm ringing they stop that, and with music playing they pause it, and the
-// light stays either way.
+// alarm (#161); with an alarm ringing they stop that, and the light stays. With only music playing the
+// button pauses it and the stop word leaves it: a song can say the word.
 func TestStopWithNothingSoundingLetsGoOfTheHeldLight(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -54,7 +54,7 @@ func TestStopWithNothingSoundingLetsGoOfTheHeldLight(t *testing.T) {
 		{"Stop, nothing sounding", false, false, func(v *Voice) { v.Stop() }, 1, 0},
 		{"stop word over an alarm", true, false, func(v *Voice) { v.Interrupt() }, 0, 0},
 		{"Stop over an alarm", true, false, func(v *Voice) { v.Stop() }, 0, 0},
-		{"stop word over music", false, true, func(v *Voice) { v.Interrupt() }, 0, 1},
+		{"stop word over music", false, true, func(v *Voice) { v.Interrupt() }, 0, 0},
 		{"Stop over music", false, true, func(v *Voice) { v.Stop() }, 0, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -70,6 +70,29 @@ func TestStopWithNothingSoundingLetsGoOfTheHeldLight(t *testing.T) {
 				t.Error("the alarm was not stopped")
 			}
 		})
+	}
+}
+
+// The wake word and then "stop" over music still pauses it: the turn the wake word opened is listening,
+// and the music is what was meant.
+func TestStopWordAfterTheWakeWordPausesTheMusic(t *testing.T) {
+	_, _, paused := stopRoom(t, true)
+	c := idleTurn(t)
+	c.enter(phaseListening)
+	v := &Voice{turn: c}
+
+	v.Interrupt()
+
+	select {
+	case e := <-c.events:
+		if e.kind != evCancel {
+			t.Fatalf("the turn was sent %v, want a cancel", e.kind)
+		}
+	default:
+		t.Fatal("the stop word did not cancel the turn the wake word opened")
+	}
+	if *paused != 1 {
+		t.Errorf("paused the music %d times, want 1", *paused)
 	}
 }
 
