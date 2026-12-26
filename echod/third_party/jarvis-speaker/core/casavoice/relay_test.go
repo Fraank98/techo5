@@ -24,6 +24,10 @@ type relayFixture struct {
 }
 
 func newRelayFixture(t *testing.T) (*relayFixture, *Relay, *websocket.Conn) {
+	return relayFixtureWithClient(t, nil)
+}
+
+func relayFixtureWithClient(t *testing.T, setup func(*Client)) (*relayFixture, *Relay, *websocket.Conn) {
 	t.Helper()
 	f := &relayFixture{peer: make(chan *websocket.Conn, 1), ticks: make(chan time.Time)}
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -42,6 +46,9 @@ func newRelayFixture(t *testing.T) (*relayFixture, *Relay, *websocket.Conn) {
 	client, err := NewClient(testSettings(f.server))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if setup != nil {
+		setup(client)
 	}
 	r, err := dialRelay(context.Background(), client, RelayHello{Gate: "raw", Firmware: "test"}, func() (<-chan time.Time, func()) {
 		return f.ticks, func() {}
@@ -120,6 +127,9 @@ func TestRelayPacesFramesAtTwentyMilliseconds(t *testing.T) {
 	for frame := 0; frame < 2; frame++ {
 		f.ticks <- time.Time{}
 		kind, data := readMessage(t, peer)
+		if got := r.Queued(); got != 1-frame {
+			t.Fatalf("tick %d left %d frames queued", frame+1, got)
+		}
 		if kind != websocket.BinaryMessage || len(data) != 640 {
 			t.Fatalf("frame type=%d bytes=%d", kind, len(data))
 		}
@@ -128,6 +138,114 @@ func TestRelayPacesFramesAtTwentyMilliseconds(t *testing.T) {
 				t.Fatalf("sample %d", i)
 			}
 		}
+	}
+}
+
+func TestRelayReportsTheFramesStillQueued(t *testing.T) {
+	f, r, peer := newRelayFixture(t)
+	readMessage(t, peer)
+	if r.Queued() != 0 {
+		t.Fatalf("queued %d before any audio", r.Queued())
+	}
+	if err := r.SendPCM16(make([]int16, 3*320+100)); err != nil {
+		t.Fatal(err)
+	}
+	if r.Queued() != 3 {
+		t.Fatalf("queued %d, want the three whole frames", r.Queued())
+	}
+	f.ticks <- time.Time{}
+	readMessage(t, peer)
+	if r.Queued() != 2 {
+		t.Fatalf("queued %d after one frame left", r.Queued())
+	}
+}
+
+func TestRelayCatchesUpInOrder(t *testing.T) {
+	f, r, peer := newRelayFixture(t)
+	readMessage(t, peer)
+	enqueue := func(first, count int) {
+		pcm := make([]int16, count*320)
+		for i := range pcm {
+			pcm[i] = int16(first + i/320)
+		}
+		if err := r.SendPCM16(pcm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue(0, 10)
+	next := 0
+	for tick, count := range []int{4, 4, 2, 1, 1} {
+		if tick == 1 {
+			enqueue(10, 2) // live input joins the tail, behind the remaining six
+		}
+		f.ticks <- time.Time{}
+		for range count {
+			kind, pcm := readMessage(t, peer)
+			if kind != websocket.BinaryMessage || len(pcm) != 640 || int(binary.LittleEndian.Uint16(pcm)) != next {
+				t.Fatalf("tick %d: expected PCM frame %d", tick+1, next)
+			}
+			next++
+		}
+		want := 12 - next
+		if tick == 0 {
+			want -= 2
+		}
+		if got := r.Queued(); got != want {
+			t.Fatalf("tick %d: queued %d, want %d", tick+1, got, want)
+		}
+	}
+}
+
+// Hold the writer after its first PCM has actually reached the wire.
+type pauseAfterWrite struct {
+	net.Conn
+	armed   atomic.Bool
+	release chan struct{}
+}
+
+func (c *pauseAfterWrite) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if c.armed.Swap(false) {
+		<-c.release
+	}
+	return n, err
+}
+
+func TestRelayCloseDuringCatchUp(t *testing.T) {
+	var wire *pauseAfterWrite
+	f, r, peer := relayFixtureWithClient(t, func(client *Client) {
+		client.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			wire = &pauseAfterWrite{Conn: conn, release: make(chan struct{})}
+			return wire, nil
+		}
+	})
+	readMessage(t, peer)
+	resume := sync.OnceFunc(func() { close(wire.release) })
+	defer resume()
+	wire.armed.Store(true)
+	if err := r.SendPCM16(make([]int16, 8*320)); err != nil {
+		t.Fatal(err)
+	}
+	f.ticks <- time.Time{}
+	if kind, _ := readMessage(t, peer); kind != websocket.BinaryMessage {
+		t.Fatal("expected first PCM")
+	}
+	go r.Close()
+	waitClosed(t, r.closing)
+	resume()
+	kind, data := readMessage(t, peer)
+	var stop map[string]string
+	if kind != websocket.TextMessage || json.Unmarshal(data, &stop) != nil || stop["type"] != "stop" || stop["reason"] != "user" {
+		t.Fatalf("expected stop immediately after first PCM, got %s", data)
+	}
+	waitClosed(t, r.sendDone)
+	waitClosed(t, r.Closed())
+	if _, _, err := peer.ReadMessage(); err == nil {
+		t.Fatal("message after stop")
 	}
 }
 
@@ -171,6 +289,21 @@ func TestRelaySendsStopOnClose(t *testing.T) {
 	var stop map[string]string
 	if kind != websocket.TextMessage || json.Unmarshal(data, &stop) != nil || !reflect.DeepEqual(stop, map[string]string{"type": "stop", "reason": "user"}) {
 		t.Fatalf("stop %s", data)
+	}
+}
+
+func TestRelayStopSendsTheReasonItWasGiven(t *testing.T) {
+	// A privacy stop must not read as "user": only the latter flushes the buffered uplink.
+	for given, want := range map[string]string{"privacy": "privacy", "idle": "idle", "client_error": "client_error", "user": "user", "": "client_error", "hangup": "client_error"} {
+		_, r, peer := newRelayFixture(t)
+		readMessage(t, peer)
+		r.Stop(given)
+		r.Close()
+		kind, data := readMessage(t, peer)
+		var stop map[string]string
+		if kind != websocket.TextMessage || json.Unmarshal(data, &stop) != nil || !reflect.DeepEqual(stop, map[string]string{"type": "stop", "reason": want}) {
+			t.Fatalf("Stop(%q) sent %s, want reason %q", given, data, want)
+		}
 	}
 }
 

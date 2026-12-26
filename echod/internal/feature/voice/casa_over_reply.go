@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HuskerMinion/techo5/echod/internal/config"
+	cv "github.com/Fraank98/jarvis-speaker/core/casavoice"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/vad"
 )
@@ -164,8 +164,8 @@ type overReply struct {
 	unsent bool
 	waited int
 	energy float64
-	// The Live relay plays the opening out at capture speed. Track the
-	// end of speech in that queue, excluding any trailing silence.
+	// Track the end of speech in the Live opening queue, excluding trailing silence.
+	live         bool
 	openingVoice voiceWindows
 	voiceEnd     int
 	// lead is the quiet that waits so far with no sound after it yet, the last lateAfter frames of it:
@@ -183,14 +183,15 @@ func (o *overReply) setMode(m gateMode) {
 }
 
 // begin is a session being opened: the last one is forgotten, and nothing goes out until sending.
-func (o *overReply) begin() {
+func (o *overReply) begin(live bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.sounding, o.began, o.held, o.user, o.kept, o.late, o.calm = false, false, false, false, nil, 0, 0
 	o.interrupted, o.release = false, nil
 	o.unsent, o.waited, o.energy, o.lead, o.spoken = true, 0, 0, nil, false
 	o.openingVoice, o.voiceEnd = voiceWindows{}, 0
-	if config.Get().CasaVoice.Live.Enabled {
+	o.live = live
+	if live {
 		o.openingVoice.ears = newVoiceDetector()
 	}
 }
@@ -203,15 +204,23 @@ func (o *overReply) interrupt() {
 	o.interrupted, o.sounding, o.began, o.held = true, false, false, false
 }
 
-// On connection only the voiced part of the opening needs to reach the
-// provider. Subsequent speech follows whatever audio is still ahead of it.
+// drainRate is in samples per captured sample while audio is queued.
+func (o *overReply) drainRate() int {
+	if o.live {
+		return cv.RelayCatchUp
+	}
+	return 1
+}
+
+// Estimate the time to the last speech in the opening, or through the remaining
+// backlog for subsequent speech. Tick phase and the settled tail are not measured.
 func (o *overReply) speechDelay(opening bool) time.Duration {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if opening {
-		return durationOf(o.voiceEnd)
+		return durationOf(o.voiceEnd) / time.Duration(o.drainRate())
 	}
-	return durationOf(o.late)
+	return durationOf(o.late) / time.Duration(o.drainRate())
 }
 
 func (o *overReply) playbackStarted() {
@@ -220,7 +229,7 @@ func (o *overReply) playbackStarted() {
 	o.interrupted = false
 }
 
-// sending is the session open, and what waited for it going out a frame at a time.
+// sending marks the start of transmission; the log durations describe captured audio.
 func (o *overReply) sending() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -253,16 +262,10 @@ func (o *overReply) filter(pcm []int16, replying bool) (send []int16, heard over
 		send, o.release = append(o.release, send...), nil
 	}
 
-	// What was kept and then sent in one piece reaches the provider a frame at a time, and so does all
-	// that was said while the session was opening, the history before the wake word included: some
-	// 4.6 s of it, 2.25 s of history and 2.4 s to connect (measured 2026-12-10). Everything after would
-	// run that much late for the rest of the conversation. Quiet is left out until it does not.
-	//
-	// Not out of what waits for the session, though: that is the first sentence, all of it when it ended
-	// before the session opened (2026-12-11), and it goes as it was said. What it runs late by is made
-	// up from the quiet after it. Only the quiet before its first sound is left out: the history reaches
-	// back 3 s for a wake word that can be 2.5 s late or 0.6 (detect's v6Heard), and 2.4 s of nothing
-	// ahead of the sentence put the reply that much later (2026-12-12).
+	// The opening can contain the entire request: 4.6 s of history and connection
+	// time were measured on WebRTC (2026-12-10). Preserve it from the first sound.
+	// Later, WebRTC needs quiet omissions to catch up; Live drains queued speech
+	// faster too. Once caught up, send quiet again so provider time keeps moving.
 	switch {
 	case o.unsent:
 		send = o.fromFirstSound(send)
@@ -285,7 +288,7 @@ func (o *overReply) filter(pcm []int16, replying bool) (send []int16, heard over
 	default:
 		o.calm = 0
 	}
-	o.late = max(o.late+len(send)-len(pcm), 0)
+	o.late = max(o.late+len(send)-o.drainRate()*len(pcm), 0)
 	return send, heard
 }
 

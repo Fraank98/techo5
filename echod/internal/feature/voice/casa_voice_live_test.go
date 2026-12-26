@@ -299,10 +299,10 @@ func TestLiveOpeningSpeechReachesTheRelayBeforeSilence(t *testing.T) {
 	c.now = func() time.Time { return now }
 	c.turnEvent(ready)
 	until := c.liveUntil
-	if delay := until.Sub(now) - liveSilence; delay < 4100*time.Millisecond || delay > 4160*time.Millisecond {
+	if delay := until.Sub(now) - liveSilence; delay < 1025*time.Millisecond || delay > 1040*time.Millisecond {
 		t.Fatalf("opening must account for the last speech, not trailing noise: %v", delay)
 	}
-	now = now.Add(2300 * time.Millisecond)
+	now = now.Add(575 * time.Millisecond) // partial arrives before the queued speech is through
 	c.turnEvent(event{kind: evHeard, text: "play some"})
 	if c.liveUntil != until {
 		t.Fatal("partial transcript shortened the time left for queued speech")
@@ -327,7 +327,7 @@ func TestLiveNoiseDoesNotExtendOpeningOrCarrySpeechAcrossSessions(t *testing.T) 
 	liveTestConfig(t, config.CasaVoice{Live: config.CasaVoiceLive{Enabled: true}})
 	soundingReply(t)
 	o := &c.casa.over
-	o.begin()
+	o.begin(true)
 	for range 20 {
 		o.filter(frameAt(voiceLevel), false)
 	}
@@ -335,7 +335,7 @@ func TestLiveNoiseDoesNotExtendOpeningOrCarrySpeechAcrossSessions(t *testing.T) 
 	if o.speechDelay(true) == 0 {
 		t.Fatal("lost speech before the connection opened")
 	}
-	o.begin()
+	o.begin(true)
 	for range 224 {
 		o.filter(frameAt(noiseLevel), false)
 	}
@@ -390,7 +390,7 @@ func openListeningRelay(t *testing.T, initial []int16) (*conversation, *cv.Relay
 		t.Fatal(err)
 	}
 	t.Cleanup(relay.Close)
-	c.casa.over.begin()
+	c.casa.over.begin(true)
 	if len(initial) > 0 {
 		initial, _ = c.casa.over.filter(initial, false)
 	}

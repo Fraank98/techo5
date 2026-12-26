@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 )
@@ -269,7 +270,7 @@ func TestOpeningKeepsSpeechAndQuietOnsets(t *testing.T) {
 func TestWhatWasSaidWhileTheSessionOpenedCatchesUp(t *testing.T) {
 	soundingReply(t)
 	var o overReply
-	o.begin()
+	o.begin(false) // WebRTC sends at capture speed
 
 	waiting := 0
 	say := func(frames, level int) {
@@ -298,6 +299,9 @@ func TestWhatWasSaidWhileTheSessionOpenedCatchesUp(t *testing.T) {
 	}
 
 	o.sending()
+	if got := o.speechDelay(false); got != time.Duration(waiting)*20*time.Millisecond {
+		t.Fatalf("WebRTC backlog of %d frames: delay %v", waiting, got)
+	}
 	left := 0
 	for range lateAfter + waiting + 20 {
 		if send, _ := o.filter(frameAt(0), false); len(send) == 0 {
@@ -327,6 +331,41 @@ func TestWhatIsSentCatchesUpWithTheMicrophones(t *testing.T) {
 	}
 	if left != behind {
 		t.Fatalf("%d frames of quiet were left out to make up %d", left, behind)
+	}
+}
+
+func TestLiveBacklogStopsDroppingQuietWhenCaughtUp(t *testing.T) {
+	soundingReply(t)
+	var o overReply
+	o.begin(true)
+	for range 40 {
+		o.filter(frameAt(voiceLevel), false)
+	}
+	o.sending()
+	if got := o.speechDelay(true); got != 200*time.Millisecond {
+		t.Fatalf("800 ms of opening speech: delay %v", got)
+	}
+	for i := 1; i <= 14; i++ {
+		send, _ := o.filter(frameAt(0), false)
+		// Ten paced quiet frames remove 30 frames of backlog. The next
+		// three are omitted and drain the last 10; frame 14 must be sent.
+		if omitted := len(send) == 0; omitted != (i >= 11 && i <= 13) {
+			t.Fatalf("quiet frame %d: sent %d samples", i, len(send))
+		}
+		switch i {
+		case 10:
+			if got := o.speechDelay(false); got != 50*time.Millisecond {
+				t.Fatalf("10 frames still queued: delay %v", got)
+			}
+		case 12:
+			if o.late != 2*mic.FrameSamples {
+				t.Fatalf("before final catch-up frame: late %d", o.late)
+			}
+		case 13, 14:
+			if o.late != 0 || o.speechDelay(false) != 0 {
+				t.Fatalf("after frame %d: late %d", i, o.late)
+			}
+		}
 	}
 }
 
