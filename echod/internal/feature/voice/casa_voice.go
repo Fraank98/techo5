@@ -151,7 +151,7 @@ func (b *casaVoiceBackend) Start(string) error {
 	}
 	// A follow-up finds the session open and starts nothing: what the filter knows of it still holds.
 	if b.engine.VoiceState() == "idle" {
-		b.over.begin()
+		b.over.begin(settings.Live.Enabled)
 		b.staleAudio.Store(true)
 	}
 	// The first sentence goes to the provider as audio, as every one after it does, and not as text from
@@ -163,9 +163,11 @@ func (b *casaVoiceBackend) Start(string) error {
 		if settings.Live.Enabled {
 			// While the heartbeat is outstanding, keep the opening in Engine's
 			// PCM buffer rather than blocking the 64-frame send queue.
+			start := time.Now()
 			if err := admit(ctx); err != nil {
 				return nil, err
 			}
+			admitted := time.Now()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -177,6 +179,15 @@ func (b *casaVoiceBackend) Start(string) error {
 			if err != nil {
 				return nil, err
 			}
+			dialed := time.Now()
+			go func() {
+				select {
+				case <-session.Opened():
+					slog.Info("casa voice: live ready", "admit_ms", admitted.Sub(start).Milliseconds(),
+						"dial_ms", dialed.Sub(admitted).Milliseconds(), "ready_ms", time.Since(dialed).Milliseconds())
+				case <-session.Closed():
+				}
+			}()
 			return engineRelay(session), nil
 		}
 		if b.dialWebRTC != nil {

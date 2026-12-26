@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,11 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+// RelayCatchUp is the maximum number of queued 20 ms frames sent in one tick.
+const RelayCatchUp = 4
+
+const settledFrames = 2
 
 type RelayHello struct {
 	Gate, Firmware string
@@ -71,6 +77,10 @@ func (r *Relay) Events() <-chan map[string]any { return r.events }
 func (r *Relay) PCM() <-chan []int16           { return r.pcm }
 func (r *Relay) Opened() <-chan struct{}       { return r.opened }
 func (r *Relay) Closed() <-chan struct{}       { return r.done }
+
+// Queued is the number of 20 ms frames accepted by SendPCM16 and not yet sent.
+func (r *Relay) Queued() int { return len(r.queue) }
+
 func (r *Relay) SendJSON(any) error {
 	return fmt.Errorf("casa voice: relay does not support client events")
 }
@@ -113,6 +123,8 @@ func (r *Relay) send() {
 		case <-r.closing:
 			return
 		case <-r.ticks:
+		}
+		for sent := 0; sent < RelayCatchUp; sent++ {
 			select {
 			case <-r.closing:
 				return
@@ -135,6 +147,10 @@ func (r *Relay) send() {
 				}
 				err := r.conn.WriteMessage(websocket.BinaryMessage, frame)
 				r.writeLock <- struct{}{}
+				if errors.Is(err, websocket.ErrCloseSent) {
+					// The reader has answered the peer's close frame and owns its reason.
+					return
+				}
 				if err != nil {
 					reason := "write_error"
 					select {
@@ -147,6 +163,9 @@ func (r *Relay) send() {
 				}
 			default:
 			}
+			if r.Queued() <= settledFrames {
+				break
+			}
 		}
 	}
 }
@@ -158,6 +177,11 @@ func (r *Relay) receive() {
 	for {
 		kind, data, err := r.conn.ReadMessage()
 		if err != nil {
+			var closeFrame *websocket.CloseError
+			// Gorilla also synthesizes a CloseError for an unframed EOF.
+			if errors.As(err, &closeFrame) && closeFrame.Code != websocket.CloseAbnormalClosure && closeFrame.Text != "" {
+				reason = closeFrame.Text
+			}
 			return
 		}
 		switch kind {
@@ -228,7 +252,23 @@ func (r *Relay) finish(reason string) {
 	})
 }
 
-func (r *Relay) Close() {
+// Stop ends the session and tells the relay why. The relay accepts four reasons; any other is
+// sent as client_error. The reason is not cosmetic: for "user" the relay first flushes the
+// buffered tail of the uplink to the provider, for "privacy" it does not, so a physical mute must
+// never be reported as "user".
+func (r *Relay) Stop(reason string) {
+	switch reason {
+	case "user", "idle", "privacy", "client_error":
+	default:
+		reason = "client_error"
+	}
+	r.stop(reason)
+}
+
+// Close stops the session as the user's own end of it.
+func (r *Relay) Close() { r.stop("user") }
+
+func (r *Relay) stop(why string) {
 	r.userClose.Do(func() {
 		select {
 		case <-r.done:
@@ -249,7 +289,7 @@ func (r *Relay) Close() {
 		case <-r.writeLock:
 			if err := r.conn.SetWriteDeadline(deadline); err != nil {
 				reason = "stop_failed"
-			} else if err := r.conn.WriteJSON(map[string]string{"type": "stop", "reason": "user"}); err != nil {
+			} else if err := r.conn.WriteJSON(map[string]string{"type": "stop", "reason": why}); err != nil {
 				reason = "stop_failed"
 			}
 			r.writeLock <- struct{}{}
