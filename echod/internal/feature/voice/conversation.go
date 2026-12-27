@@ -501,7 +501,7 @@ func newConversation(vs *esphome.VoiceSatellite) *conversation {
 	c.ha = ha{vs: vs, watch: c.startWatch, send: c.sendChannels}
 	c.direct = newDirect(c.post)
 	c.realtime = newRealtime(c.postSure)
-	c.casa = newCasaVoice(c.postSure)
+	c.casa = newCasaVoice(c.postSure, c.muted)
 	c.be = c.ha
 
 	vs.OnPipelineEvent = c.pipeline
@@ -641,6 +641,7 @@ func (c *conversation) Run(ctx context.Context) {
 	defer c.claim.Release()
 
 	safe.Go("voice sender", func() { c.sends(ctx) })
+	safe.Go("casa voice heartbeat", func() { c.casa.heartbeatLoop(ctx) })
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -1458,9 +1459,11 @@ func (c *conversation) start(n nextTurn) (started bool) {
 				gen := rt.generation()
 				c.send("start", func() error { return rt.startFrom(gen) })
 			}
-		} else if !n.rtResume || !liveVoice(be) {
-			// A resumed Live turn already has a session. A second queued
-			// Start could finish its heartbeat after the silence timeout.
+		} else if casa, ok := be.(*casaVoiceBackend); ok && config.Get().CasaVoice.Live.Enabled {
+			if !n.rtResume { // A resumed Live turn already has a session.
+				c.send("start", casa.queuedStart(n))
+			}
+		} else {
 			c.send("start", func() error { return be.Start(asked) })
 		}
 	}

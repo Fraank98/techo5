@@ -18,6 +18,10 @@ const RelayCatchUp = 4
 
 const settledFrames = 2
 
+type relayClosed string
+
+func (relayClosed) Error() string { return "casa voice: session closed" }
+
 type RelayHello struct {
 	Gate, Firmware string
 }
@@ -28,6 +32,7 @@ type Relay struct {
 	events                         chan map[string]any
 	pcm                            chan []int16
 	opened, done, closing          chan struct{}
+	closedReason                   relayClosed // published by closing done
 	closeOnce, openOnce, userClose sync.Once
 	sendDone, readDone             chan struct{}
 	sendMu, tokenMu                sync.Mutex
@@ -90,7 +95,7 @@ func (r *Relay) SendPCM16(samples []int16) error {
 	defer r.sendMu.Unlock()
 	select {
 	case <-r.done:
-		return fmt.Errorf("casa voice: session closed")
+		return r.closedReason
 	default:
 	}
 	// sendMu serializes producers; the sender can only free queue capacity.
@@ -106,7 +111,7 @@ func (r *Relay) SendPCM16(samples []int16) error {
 		r.pending = r.pending[320:]
 		select {
 		case <-r.done:
-			return fmt.Errorf("casa voice: session closed")
+			return r.closedReason
 		case r.queue <- frame:
 		}
 	}
@@ -247,6 +252,7 @@ func (r *Relay) finish(reason string) {
 			event["reason"] = reason
 		}
 		r.events <- event
+		r.closedReason = relayClosed(reason)
 		close(r.done)
 		r.eventMu.Unlock()
 	})

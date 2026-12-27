@@ -13,6 +13,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "echod" / "third_party" / "jarvis-speaker"
 ALLOWED = {"core", "go.mod", "go.sum"}
+# Cannoli's wake confirmation and handoff differ from the shared detector.
+CANNOLI_V6 = "9a1c7ca9c2eda74b47e772306f3540ed8b9cf8a5"
 
 
 def archive(repository, commit):
@@ -22,11 +24,23 @@ def archive(repository, commit):
     ).stdout.strip()
     if len(commit) != 40:
         raise ValueError("a full commit is required")
+    stage = pathlib.Path(tempfile.mkdtemp(prefix=".jarvis-speaker-", dir=DESTINATION.parent))
+    try:
+        extract(repository, commit, stage, "core", "go.mod", "go.sum", ":(exclude)core/jarvisv6")
+        tree = f"{CANNOLI_V6}:{DESTINATION.relative_to(ROOT)}"
+        extract(ROOT, tree, stage, "core/jarvisv6")
+        (stage / "PINNED_COMMIT").write_text(commit + "\n")
+        return stage
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+
+
+def extract(repository, tree, stage, *paths):
     data = subprocess.run(
-        ["git", "-C", repository, "archive", commit, "core", "go.mod", "go.sum"],
+        ["git", "-C", repository, "archive", tree, *paths],
         check=True, capture_output=True,
     ).stdout
-    stage = pathlib.Path(tempfile.mkdtemp(prefix=".jarvis-speaker-", dir=DESTINATION.parent))
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source:
         for member in source.getmembers():
             path = pathlib.PurePosixPath(member.name)
@@ -39,8 +53,6 @@ def archive(repository, commit):
             target = stage.joinpath(*path.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(source.extractfile(member).read())
-    (stage / "PINNED_COMMIT").write_text(commit + "\n")
-    return stage
 
 
 def hashes(root):
