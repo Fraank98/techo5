@@ -80,6 +80,38 @@ func waitClosed(t *testing.T, c <-chan struct{}) {
 	}
 }
 
+type rejectedOpening struct{ *Relay }
+
+func (r rejectedOpening) BufferOpeningPCM(samples []int16) error { return r.SendPCM16(samples) }
+
+func TestOtherDeviceBeforePrefixEndsWithoutAudioError(t *testing.T) {
+	_, relay, peer := newRelayFixture(t)
+	readMessage(t, peer)
+	if err := peer.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1000, "other_device")); err != nil {
+		t.Fatal(err)
+	}
+	waitClosed(t, relay.Closed())
+	events := make(chan EngineEvent, 4)
+	engine := NewEngine(func(ev EngineEvent) {
+		if ev.Kind == EventRunEnd || ev.Kind == EventError || ev.Kind == EventStop {
+			events <- ev
+		}
+	})
+	engine.Start(nil, func(context.Context) (RealtimeSession, error) {
+		return rejectedOpening{relay}, nil
+	}, make([]int16, 320), false)
+	for _, kind := range []string{EventRunEnd, EventStop} {
+		select {
+		case ev := <-events:
+			if ev.Kind != kind || ev.Reason != "other_device" {
+				t.Fatalf("want %s for other_device, got %+v", kind, ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s after rejection", kind)
+		}
+	}
+}
+
 func TestRelayOpensOnReady(t *testing.T) {
 	_, r, peer := newRelayFixture(t)
 	kind, data := readMessage(t, peer)

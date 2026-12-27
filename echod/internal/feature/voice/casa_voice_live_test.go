@@ -51,7 +51,7 @@ func liveMain(t *testing.T) (*httptest.Server, config.CasaVoice, <-chan string) 
 
 func liveBackend() (*casaVoiceBackend, chan event) {
 	events := make(chan event, 32)
-	b := &casaVoiceBackend{post: func(e event) { events <- e }}
+	b := &casaVoiceBackend{post: func(e event) { events <- e }, muted: func() (bool, error) { return false, nil }}
 	b.engine = cv.NewEngine(b.engineEvent)
 	return b, events
 }

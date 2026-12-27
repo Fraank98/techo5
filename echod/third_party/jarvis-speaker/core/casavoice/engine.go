@@ -30,6 +30,14 @@ type RealtimeSession interface {
 
 type DialFunc func(context.Context) (RealtimeSession, error)
 
+// Only an admitted Live relay can hold PCM locally until the provider is ready.
+// WebRTC and locally transcribed turns must wait for Opened as before.
+type openingBuffer interface {
+	// Enqueue only: this runs under the generation lock and must not perform I/O.
+	BufferOpeningPCM([]int16) error
+	Stop(reason string)
+}
+
 type EngineEvent struct {
 	Kind       string
 	Buffered   bool
@@ -77,6 +85,7 @@ type Engine struct {
 
 	client      FirstTurnClient
 	session     RealtimeSession
+	staging     RealtimeSession
 	cancel      context.CancelFunc
 	generation  uint64
 	opening     bool
@@ -172,35 +181,73 @@ func (e *Engine) open(ctx context.Context, client FirstTurnClient, dial DialFunc
 		e.fail(gen, "casa-voice-open", err)
 		return
 	}
-	if !e.current(gen) {
+	e.mu.Lock()
+	if e.generation != gen {
+		e.mu.Unlock()
 		session.Close()
 		return
+	}
+	asr := e.asr
+	buffered := 0
+	// Stop takes ownership before a single sample can enter the send queue.
+	e.staging = session
+	if relay, ok := session.(openingBuffer); ok && !asr {
+		// Count the prefix against the opening limit until ready.
+		buffered = len(e.pre)
+		if buffered > 0 {
+			err = relay.BufferOpeningPCM(e.pre)
+		}
+	}
+	e.mu.Unlock()
+	if err != nil {
+		// The relay can reject hello before the adapter forwards its event.
+		if err == relayClosed("other_device") {
+			e.endOpening(gen, "other_device")
+		} else {
+			e.fail(gen, "casa-voice-audio", err)
+		}
+		return
+	}
+	var ended <-chan string
+	if source, ok := session.(interface{ OpeningEnded() <-chan string }); ok {
+		ended = source.OpeningEnded()
 	}
 	select {
 	case <-session.Opened():
 	case <-ctx.Done():
-		session.Close()
+		return
+	case reason := <-ended:
+		e.endOpening(gen, reason)
 		return
 	case <-time.After(15 * time.Second):
-		session.Close()
 		e.fail(gen, "casa-voice-open", fmt.Errorf("data channel timeout"))
 		return
 	}
 
 	e.mu.Lock()
-	asr := e.asr
+	if e.generation != gen {
+		e.mu.Unlock()
+		return
+	}
+	e.pre = e.pre[buffered:]
 	end := e.captureEnd
 	e.mu.Unlock()
+	if buffered > 0 {
+		e.publish(EngineEvent{Kind: EventRTPAudio, PCMBytes: 2 * buffered})
+	}
 	if asr {
 		select {
 		case <-end:
 		case <-ctx.Done():
-			session.Close()
 			return
 		case <-time.After(9 * time.Second):
 			// Preserve the original ordered PCM when local recognition cannot
 			// complete within the Echo Plus headroom.
 			e.mu.Lock()
+			if e.generation != gen {
+				e.mu.Unlock()
+				return
+			}
 			e.asr = false
 			e.mu.Unlock()
 			asr = false
@@ -212,7 +259,6 @@ func (e *Engine) open(ctx context.Context, client FirstTurnClient, dial DialFunc
 		e.mu.Lock()
 		if gen != e.generation {
 			e.mu.Unlock()
-			session.Close()
 			return
 		}
 		clip, e.pre = e.pre, nil
@@ -224,31 +270,27 @@ func (e *Engine) open(ctx context.Context, client FirstTurnClient, dial DialFunc
 		submitted, err = e.submitFirstTurn(ctx, client, session, clip)
 		if err != nil {
 			if !e.current(gen) {
-				session.Close()
 				return
 			}
 			e.publish(EngineEvent{Kind: EventPresence, Open: false})
 			if submitted {
-				session.Close()
 				e.fail(gen, "initial_text_send_failed", err)
 				return
 			}
 			e.publish(EngineEvent{Kind: EventRTPFlush, PCMBytes: 2 * len(clip)})
 			e.mu.Lock()
+			if gen != e.generation {
+				e.mu.Unlock()
+				return
+			}
 			e.pre = append(clip, e.pre...)
 			e.mu.Unlock()
 		}
 	}
-	if !e.current(gen) {
-		session.Close()
-		return
-	}
-
 	for {
 		e.mu.Lock()
 		if gen != e.generation {
 			e.mu.Unlock()
-			session.Close()
 			return
 		}
 		pre := e.pre
@@ -256,14 +298,21 @@ func (e *Engine) open(ctx context.Context, client FirstTurnClient, dial DialFunc
 		e.mu.Unlock()
 		if len(pre) > 0 {
 			if err := session.SendPCM16(pre); err != nil {
-				session.Close()
 				e.fail(gen, "casa-voice-audio", err)
+				return
+			}
+			if !e.current(gen) {
 				return
 			}
 			e.publish(EngineEvent{Kind: EventRTPAudio, PCMBytes: 2 * len(pre)})
 		}
 		e.mu.Lock()
+		if gen != e.generation {
+			e.mu.Unlock()
+			return
+		}
 		if len(e.pre) == 0 {
+			e.staging = nil
 			e.session = session
 			e.opening = false
 			e.cancel = nil
@@ -326,12 +375,19 @@ func (e *Engine) current(gen uint64) bool {
 	return gen == e.generation
 }
 
+func (e *Engine) endOpening(gen uint64, reason string) {
+	if e.current(gen) {
+		e.publish(EngineEvent{Kind: EventRunEnd, Reason: reason})
+		e.stopGeneration(gen, reason)
+	}
+}
+
 func (e *Engine) fail(gen uint64, code string, err error) {
 	if !e.current(gen) {
 		return
 	}
 	e.publish(EngineEvent{Kind: EventError, Code: code, Message: err.Error()})
-	e.Stop("client_error")
+	e.stopGeneration(gen, "client_error")
 }
 
 func (e *Engine) Audio(pcm []int16) error {
@@ -359,8 +415,12 @@ func (e *Engine) Audio(pcm []int16) error {
 }
 
 func (e *Engine) Stop(reason string) {
+	e.stopGeneration(0, reason)
+}
+
+func (e *Engine) stopGeneration(gen uint64, reason string) {
 	e.mu.Lock()
-	if !e.opening && e.session == nil {
+	if (gen != 0 && gen != e.generation) || (!e.opening && e.session == nil) {
 		e.mu.Unlock()
 		return
 	}
@@ -370,6 +430,8 @@ func (e *Engine) Stop(reason string) {
 		e.cancel = nil
 	}
 	session := e.session
+	staging := e.staging
+	e.staging = nil
 	client := e.client
 	e.session = nil
 	e.opening = false
@@ -393,18 +455,24 @@ func (e *Engine) Stop(reason string) {
 	if ducked {
 		e.publish(EngineEvent{Kind: EventMusic, State: "restore"})
 	}
-	if session != nil {
-		session.Close()
-		e.publish(EngineEvent{Kind: EventStop, Reason: reason})
-		if client != nil {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				defer cancel()
-				_ = client.Stop(ctx, session.Token(), reason)
-			}()
+	transport := session
+	if transport == nil {
+		transport = staging
+	}
+	if transport != nil {
+		if relay, ok := transport.(openingBuffer); ok {
+			relay.Stop(reason)
+		} else {
+			transport.Close()
 		}
-	} else {
-		e.publish(EngineEvent{Kind: EventStop, Reason: reason})
+	}
+	e.publish(EngineEvent{Kind: EventStop, Reason: reason})
+	if session != nil && client != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			_ = client.Stop(ctx, session.Token(), reason)
+		}()
 	}
 }
 

@@ -3,7 +3,7 @@ module github.com/HuskerMinion/techo5/echod
 go 1.27.0
 
 require (
-	github.com/Fraank98/jarvis-speaker v0.0.0-20261206081449-fd5394a298ed
+	github.com/Fraank98/jarvis-speaker v0.0.0-20261227200320-8560138ef419
 	github.com/Sendspin/sendspin-go v1.8.2
 	github.com/cloudsoda/go-smb2 v0.0.0-20261103071945-eb7a6cfa5657
 	github.com/emiago/diago v0.32.0
